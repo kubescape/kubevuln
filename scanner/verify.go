@@ -93,6 +93,7 @@ func GetKubescapeControlConfig(customerGUID string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer resp.Body.Close()
 
 	// Read response body
 	body, err := io.ReadAll(resp.Body)
@@ -116,13 +117,32 @@ func VerifyImageSignature(customerGUID string, imageRef string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return verifyWithTrustedKeys(imageRef, trustedKeys, verify)
+}
+
+// verifyWithTrustedKeys tries every trusted key until one of them verifies the
+// image. It returns the last verification error when no key verifies, so the
+// caller always gets a non-nil error for an unverified image.
+func verifyWithTrustedKeys(imageRef string, trustedKeys []string, verifyFn func(string, string) (bool, error)) (bool, error) {
+	if len(trustedKeys) == 0 {
+		return false, fmt.Errorf("verifying signature of image %s: no trusted signing keys are configured", imageRef)
+	}
+
+	var lastErr error
 	for _, key := range trustedKeys {
-		result, err := verify(imageRef, key)
-		if err != nil && result == true {
+		verified, err := verifyFn(imageRef, key)
+		if err == nil && verified {
 			return true, nil
 		}
+		if err != nil {
+			lastErr = err
+		}
 	}
-	return false, err
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("verifying signature of image %s: no trusted signing key verified the image", imageRef)
+	}
+	return false, lastErr
 }
 
 // Check if the image has signature
