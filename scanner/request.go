@@ -339,9 +339,13 @@ func ProcessScanRequest(scanCmd *wssc.WebsocketScanCommand, config *pkgcautils.C
 
 	report.SendAction(fmt.Sprintf("vuln scan:notifying event receiver about %v scan", scanCmd.ImageTag), true, ReportErrorsChan)
 
+	imageSignatureError := ""
+	if imageErr != nil {
+		imageSignatureError = imageErr.Error()
+	}
 	err = postScanResultsToEventReceiver(config, scanCmd, scanCmd.ImageTag,
 		scanCmd.ImageHash, scanCmd.Wlid, scanCmd.ContainerName,
-		result, preparedLayers, imageHasSignature, imageSignatureResult, imageErr.Error())
+		result, preparedLayers, imageHasSignature, imageSignatureResult, imageSignatureError)
 
 	if err != nil {
 		report.SendError(fmt.Errorf("vuln scan:notifying event receiver about %v scan failed due to %v", scanCmd.ImageTag, err.Error()), true, true, ReportErrorsChan)
