@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/kubescape/kubevuln/internal/metrics"
 	"github.com/kubescape/kubevuln/internal/vexbatch"
 )
+
+const defaultIngestConcurrency = 4
 
 // SourceFailure records an ingestion or staging failure for one configured
 // source. A failure does not discard documents successfully ingested from
@@ -47,44 +50,96 @@ func (b *Batch) Cleanup() {
 	b.cleanups = nil
 }
 
-// IngestBatch fetches, validates, and stages each source independently.
+type ingestResult struct {
+	document vexbatch.Document
+	cleanup  func()
+	failure  *SourceFailure
+	format   string
+	ingested bool
+}
+
+// IngestBatch fetches, validates, and stages sources with bounded concurrency.
+// Results are collected in configuration order, regardless of completion order.
 // Unavailable or malformed sources are recorded in Failures while valid
-// sources remain usable. This lets the scan orchestration layer report
-// individual source failures without losing valid VEX documents from the
-// same batch. Each source's outcome is also recorded on
-// kubevuln_external_vex_sources_total, so a feed that keeps failing is visible
-// without reading logs.
+// sources remain usable. Per-source metrics never include source URLs.
 func (i Ingestor) IngestBatch(ctx context.Context, sources []Source) Batch {
 	batch := Batch{
 		Documents: make([]vexbatch.Document, 0, len(sources)),
 		Failures:  make([]SourceFailure, 0),
 		cleanups:  make([]func(), 0, len(sources)),
 	}
+	if len(sources) == 0 {
+		return batch
+	}
 
-	for _, source := range sources {
-		document, err := i.Ingest(ctx, source)
-		if err != nil {
-			batch.Failures = append(batch.Failures, SourceFailure{
-				URL: source.URL,
-				Err: err,
-			})
-			metrics.RecordExternalVEXSource(ctx, string(source.Format), false)
-			continue
+	workerCount := defaultIngestConcurrency
+	if workerCount > len(sources) {
+		workerCount = len(sources)
+	}
+
+	results := make([]ingestResult, len(sources))
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				source := sources[index]
+				result := ingestResult{format: string(source.Format)}
+				document, err := i.Ingest(ctx, source)
+				if err == nil {
+					var staged vexbatch.Document
+					var cleanup func()
+					staged, cleanup, err = document.BatchDocument()
+					if err == nil {
+						result.document = staged
+						result.cleanup = cleanup
+						result.ingested = true
+					} else {
+						result.failure = &SourceFailure{URL: document.URL, Err: err}
+					}
+				} else {
+					result.failure = &SourceFailure{URL: source.URL, Err: err}
+				}
+				results[index] = result
+			}
+		}()
+	}
+
+	next := 0
+dispatch:
+	for next < len(sources) {
+		select {
+		case jobs <- next:
+			next++
+		case <-ctx.Done():
+			for remaining := next; remaining < len(sources); remaining++ {
+				results[remaining] = ingestResult{
+					format: string(sources[remaining].Format),
+					failure: &SourceFailure{
+						URL: sources[remaining].URL,
+						Err: ctx.Err(),
+					},
+				}
+			}
+			break dispatch
 		}
+	}
+	close(jobs)
+	workers.Wait()
 
-		staged, cleanup, err := document.BatchDocument()
-		if err != nil {
-			batch.Failures = append(batch.Failures, SourceFailure{
-				URL: document.URL,
-				Err: err,
-			})
-			metrics.RecordExternalVEXSource(ctx, string(source.Format), false)
-			continue
+	for index := range results {
+		result := results[index]
+		if result.failure != nil {
+			batch.Failures = append(batch.Failures, *result.failure)
 		}
-
-		batch.Documents = append(batch.Documents, staged)
-		batch.cleanups = append(batch.cleanups, cleanup)
-		metrics.RecordExternalVEXSource(ctx, string(source.Format), true)
+		if result.ingested {
+			batch.Documents = append(batch.Documents, result.document)
+			batch.cleanups = append(batch.cleanups, result.cleanup)
+		}
+		metrics.RecordExternalVEXSource(ctx, result.format, result.ingested)
 	}
 
 	return batch
