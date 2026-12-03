@@ -101,6 +101,8 @@ func TestIngestorIngestBatchRecordsSourceOutcomes(t *testing.T) {
 	defer batch.Cleanup()
 	require.Len(t, batch.Documents, 1)
 	require.Len(t, batch.Failures, 2)
+	require.Equal(t, server.URL+"/unavailable", batch.Failures[0].URL)
+	require.Equal(t, server.URL+"/openvex", batch.Failures[1].URL)
 
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	w := httptest.NewRecorder()
