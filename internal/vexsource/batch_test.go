@@ -2,9 +2,11 @@ package vexsource
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,7 +29,13 @@ func TestIngestorIngestBatchKeepsSuccessfulSources(t *testing.T) {
 	server := httptest.NewTLSServer(mux)
 	defer server.Close()
 
-	ingestor := Ingestor{Fetcher: &safefetch.Fetcher{Client: server.Client(), MaxBytes: 1 << 20}}
+	ingestor := Ingestor{
+		Fetcher: &safefetch.Fetcher{
+			Client:   server.Client(),
+			MaxBytes: 1 << 20,
+		},
+	}
+
 	batch := ingestor.IngestBatch(context.Background(), []Source{
 		{URL: server.URL + "/valid"},
 		{URL: server.URL + "/invalid"},
@@ -45,17 +53,22 @@ func TestIngestorIngestBatchKeepsSuccessfulSources(t *testing.T) {
 	batch.Cleanup()
 	_, err = os.Stat(stagedPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// Cleanup is intentionally idempotent for deferred and error paths.
 	batch.Cleanup()
 }
 
 func TestIngestorIngestBatchEmptySources(t *testing.T) {
 	batch := (Ingestor{}).IngestBatch(context.Background(), nil)
+
 	require.Empty(t, batch.Documents)
 	require.Empty(t, batch.Failures)
 	require.NoError(t, batch.Err())
 	batch.Cleanup()
 }
 
+// TestIngestorIngestBatchRecordsSourceOutcomes checks every source is counted once, under
+// its own format, whether it fails to fetch, fails validation or is staged.
 func TestIngestorIngestBatchRecordsSourceOutcomes(t *testing.T) {
 	m, err := metrics.New()
 	require.NoError(t, err)
@@ -72,10 +85,17 @@ func TestIngestorIngestBatchRecordsSourceOutcomes(t *testing.T) {
 	server := httptest.NewTLSServer(mux)
 	defer server.Close()
 
-	ingestor := Ingestor{Fetcher: &safefetch.Fetcher{Client: server.Client(), MaxBytes: 1 << 20}}
+	ingestor := Ingestor{
+		Fetcher: &safefetch.Fetcher{
+			Client:   server.Client(),
+			MaxBytes: 1 << 20,
+		},
+	}
+
 	batch := ingestor.IngestBatch(context.Background(), []Source{
 		{URL: server.URL + "/openvex"},
 		{URL: server.URL + "/unavailable", Format: vexbatch.FormatOpenVEX},
+		// An OpenVEX body declared as CSAF fails validation, not the fetch.
 		{URL: server.URL + "/openvex", Format: vexbatch.FormatCSAF},
 	})
 	defer batch.Cleanup()
@@ -92,36 +112,107 @@ func TestIngestorIngestBatchRecordsSourceOutcomes(t *testing.T) {
 	require.NotContains(t, body, server.URL, "source URLs must not become metric labels")
 }
 
+
 func TestIngestorIngestBatchBoundsConcurrencyAndPreservesOrder(t *testing.T) {
+	const sourceCount = defaultIngestConcurrency * 3
+
+	initialStarted := make(chan struct{}, sourceCount)
+	initialRelease := make(chan struct{})
+	firstRelease := make(chan struct{})
+	otherFinished := make(chan struct{}, sourceCount-1)
+
 	var active atomic.Int32
 	var maximum atomic.Int32
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		current := active.Add(1)
+		defer active.Add(-1)
+
 		for {
 			old := maximum.Load()
 			if current <= old || maximum.CompareAndSwap(old, current) {
 				break
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
-		active.Add(-1)
+
+		initialStarted <- struct{}{}
+		<-initialRelease
+
+		if r.URL.Path == "/doc-0" {
+			<-firstRelease
+		}
+
+		index := strings.TrimPrefix(r.URL.Path, "/doc-")
+		document := strings.Replace(
+			validOpenVEX,
+			"https://example.com/vex-1",
+			"https://example.com/vex-"+index,
+			1,
+		)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(validOpenVEX))
+		_, _ = w.Write([]byte(document))
+
+		if r.URL.Path != "/doc-0" {
+			otherFinished <- struct{}{}
+		}
 	})
 	server := httptest.NewTLSServer(mux)
 	defer server.Close()
 
-	sources := make([]Source, defaultIngestConcurrency*3)
+	sources := make([]Source, sourceCount)
 	for index := range sources {
-		sources[index] = Source{URL: server.URL + "/doc-" + string(rune('a'+index))}
+		sources[index] = Source{URL: fmt.Sprintf("%s/doc-%d", server.URL, index)}
 	}
-	batch := (Ingestor{Fetcher: &safefetch.Fetcher{Client: server.Client(), MaxBytes: 1 << 20}}).IngestBatch(context.Background(), sources)
+
+	ingestor := Ingestor{Fetcher: &safefetch.Fetcher{Client: server.Client(), MaxBytes: 1 << 20}}
+	batchResult := make(chan Batch, 1)
+	go func() {
+		batchResult <- ingestor.IngestBatch(context.Background(), sources)
+	}()
+
+	// Hold the first four requests until all workers are active. This proves
+	// the concurrency ceiling without relying on scheduler timing or sleeps.
+	for index := 0; index < defaultIngestConcurrency; index++ {
+		select {
+		case <-initialStarted:
+		case <-time.After(5 * time.Second):
+			close(initialRelease)
+			close(firstRelease)
+			t.Fatal("timed out waiting for all ingestion workers to start")
+		}
+	}
+	close(initialRelease)
+
+	// Keep source zero blocked until every later source has completed. The
+	// resulting completion order is therefore different from input order.
+	for index := 1; index < sourceCount; index++ {
+		select {
+		case <-otherFinished:
+		case <-time.After(5 * time.Second):
+			close(firstRelease)
+			t.Fatal("timed out waiting for later sources to finish")
+		}
+	}
+	close(firstRelease)
+
+	var batch Batch
+	select {
+	case batch = <-batchResult:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for batch ingestion")
+	}
 	defer batch.Cleanup()
 
-	require.Len(t, batch.Documents, len(sources))
+	require.Len(t, batch.Documents, sourceCount)
 	require.Empty(t, batch.Failures)
 	require.Equal(t, int32(defaultIngestConcurrency), maximum.Load())
+
+	for index, document := range batch.Documents {
+		data, err := os.ReadFile(document.Path)
+		require.NoError(t, err)
+		require.Contains(t, string(data), fmt.Sprintf("https://example.com/vex-%d", index))
+	}
 }
 
 func TestIngestorIngestBatchCancellationMarksUndispatchedSources(t *testing.T) {
@@ -138,4 +229,77 @@ func TestIngestorIngestBatchCancellationMarksUndispatchedSources(t *testing.T) {
 		require.ErrorIs(t, failure.Err, context.Canceled)
 	}
 	batch.Cleanup()
+}
+
+// BenchmarkIngestBatchSequentialVsConcurrent compares the former sequential
+// ingestion behavior with the bounded worker-pool implementation using the
+// same delayed HTTP sources. Run with -benchtime=1x for a direct before/after
+// wall-clock comparison without benchmark auto-calibration changing the input.
+func BenchmarkIngestBatchSequentialVsConcurrent(b *testing.B) {
+	const (
+		sourceCount   = 8
+		responseDelay = 20 * time.Millisecond
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(responseDelay)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(validOpenVEX))
+	})
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+
+	sources := make([]Source, sourceCount)
+	for index := range sources {
+		sources[index] = Source{URL: fmt.Sprintf("%s/source-%d", server.URL, index)}
+	}
+	ingestor := Ingestor{Fetcher: &safefetch.Fetcher{Client: server.Client(), MaxBytes: 1 << 20}}
+
+	b.Run("before_sequential", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for index := 0; index < b.N; index++ {
+			batch := ingestBatchSequential(context.Background(), ingestor, sources)
+			batch.Cleanup()
+		}
+	})
+
+	b.Run("after_bounded_parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for index := 0; index < b.N; index++ {
+			batch := ingestor.IngestBatch(context.Background(), sources)
+			batch.Cleanup()
+		}
+	})
+}
+
+// ingestBatchSequential mirrors the pre-worker-pool IngestBatch loop and is
+// kept only as the benchmark's baseline implementation.
+func ingestBatchSequential(ctx context.Context, ingestor Ingestor, sources []Source) Batch {
+	batch := Batch{
+		Documents: make([]vexbatch.Document, 0, len(sources)),
+		Failures:  make([]SourceFailure, 0),
+		cleanups:  make([]func(), 0, len(sources)),
+	}
+
+	for _, source := range sources {
+		document, err := ingestor.Ingest(ctx, source)
+		if err != nil {
+			batch.Failures = append(batch.Failures, SourceFailure{URL: source.URL, Err: err})
+			continue
+		}
+
+		staged, cleanup, err := document.BatchDocument()
+		if err != nil {
+			batch.Failures = append(batch.Failures, SourceFailure{URL: document.URL, Err: err})
+			continue
+		}
+
+		batch.Documents = append(batch.Documents, staged)
+		batch.cleanups = append(batch.cleanups, cleanup)
+	}
+
+	return batch
 }

@@ -58,10 +58,14 @@ type ingestResult struct {
 	ingested bool
 }
 
-// IngestBatch fetches, validates, and stages sources with bounded concurrency.
-// Results are collected in configuration order, regardless of completion order.
-// Unavailable or malformed sources are recorded in Failures while valid
-// sources remain usable. Per-source metrics never include source URLs.
+// IngestBatch fetches, validates, and stages each source independently with
+// bounded concurrency. Results are collected in configuration order,
+// regardless of completion order. Unavailable or malformed sources are
+// recorded in Failures while valid sources remain usable. This lets the scan
+// orchestration layer report individual source failures without losing valid
+// VEX documents from the same batch. Each source's outcome is also recorded on
+// kubevuln_external_vex_sources_total, so a feed that keeps failing is visible
+// without reading logs. Per-source metrics never include source URLs.
 func (i Ingestor) IngestBatch(ctx context.Context, sources []Source) Batch {
 	batch := Batch{
 		Documents: make([]vexbatch.Document, 0, len(sources)),
@@ -108,22 +112,33 @@ func (i Ingestor) IngestBatch(ctx context.Context, sources []Source) Batch {
 		}()
 	}
 
+	markCancelled := func(start int, err error) {
+		for remaining := start; remaining < len(sources); remaining++ {
+			results[remaining] = ingestResult{
+				format: string(sources[remaining].Format),
+				failure: &SourceFailure{
+					URL: sources[remaining].URL,
+					Err: err,
+				},
+			}
+		}
+	}
+
 	next := 0
 dispatch:
 	for next < len(sources) {
+		// Check before select so an already-cancelled context cannot randomly
+		// dispatch another ready job.
+		if err := ctx.Err(); err != nil {
+			markCancelled(next, err)
+			break
+		}
+
 		select {
 		case jobs <- next:
 			next++
 		case <-ctx.Done():
-			for remaining := next; remaining < len(sources); remaining++ {
-				results[remaining] = ingestResult{
-					format: string(sources[remaining].Format),
-					failure: &SourceFailure{
-						URL: sources[remaining].URL,
-						Err: ctx.Err(),
-					},
-				}
-			}
+			markCancelled(next, ctx.Err())
 			break dispatch
 		}
 	}
