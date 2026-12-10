@@ -4,3 +4,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      kubescape-workflows:
+        patterns:
+          - "kubescape/workflows"
+          - "kubescape/workflows/*"
