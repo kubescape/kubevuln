@@ -58,7 +58,7 @@ const (
 // distro detection) of vendors that maintain authoritative vulnerability feeds
 // already integrated into the Grype DB. For these images CPE name-fuzzing only
 // adds false positives, so adaptive mode falls back to Grype defaults.
-var defaultTrustedVendors = []string{"echo", "chainguard", "wolfi", "minimos"}
+var defaultTrustedVendors = []string{"echo", "chainguard", "wolfi", "minimos", "redhat"}
 
 // VEXSourceConfig describes one external VEX feed configured in clusterData.json
 // or, as a JSON array, in the VEXSOURCES environment variable.

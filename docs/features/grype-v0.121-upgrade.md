@@ -49,6 +49,17 @@ no overlap relationships at all and the nginx one has a single overlap that no m
 suppresses, so neither exercises the suppression. Expect the difference, if anywhere, on
 RPM-based images carrying bundled binaries.
 
+That suppression only covers vulnerabilities the OS package's feed lists as **fixed**. A
+vulnerability the distro feed has no record of still reached the binary-cataloged copy of
+an RPM-owned file (for example `/usr/sbin/nginx` in a UBI image) and, with CPE matching on,
+matched the upstream NVD record with a fix version the backported RPM never reaches.
+`ScanSBOM` therefore also runs `removePackagesByOverlap` (`adapters/v1/overlap.go`) on the
+result of `pkg.FromCollection`: a port of grype's own unexported step from `pkg.Provide`,
+which drops packages an OS package owns before matching. It differs from grype in one way:
+the version comparison ignores an RPM/deb epoch, so `2:1.26.3-16.el10_3.3` still owns the
+binary `1.26.3`. The pinned-DB fixtures scan to the same results with it. Re-check the port
+against grype's `removePackagesByOverlap` / `excludePackage` on every grype upgrade.
+
 ## Source resolution is pinned to one provider
 
 Syft v1.55 added an `oci-model` source provider for OCI model artifacts and tagged it

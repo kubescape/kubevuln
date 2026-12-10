@@ -93,7 +93,6 @@ func TestLoadConfigRejectsNonPositiveScanConcurrency(t *testing.T) {
 	}
 }
 
-
 func TestLoadConfigRejectsNonPositiveMaxImageSize(t *testing.T) {
 	for _, v := range []string{"0", "-1"} {
 		t.Run(v, func(t *testing.T) {
@@ -319,6 +318,9 @@ func TestLoadConfigTrustedVendors(t *testing.T) {
 	c, err := LoadConfig("testdata")
 	assert.NoError(t, err)
 	assert.Equal(t, defaultTrustedVendors, c.TrustedVendors)
+	// RHEL/UBI images: Red Hat backports fixes without changing the upstream version, so
+	// CPE matches against NVD report fix versions the RPMs never reach.
+	assert.Contains(t, c.TrustedVendors, "redhat")
 
 	viper.Reset()
 	c, err = LoadConfig("testdata_matching/explicit_adaptive")

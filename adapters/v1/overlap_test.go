@@ -1,0 +1,145 @@
+package v1
+
+import (
+	"testing"
+
+	"github.com/anchore/grype/grype"
+	"github.com/anchore/grype/grype/distro"
+	"github.com/anchore/grype/grype/pkg"
+	"github.com/anchore/grype/grype/version"
+	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/anchore/grype/grype/vulnerability/mock"
+	"github.com/anchore/syft/syft/cpe"
+	"github.com/anchore/syft/syft/file"
+	syftPkg "github.com/anchore/syft/syft/pkg"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const nginxPath = "/usr/sbin/nginx"
+
+// rpmOwning is an RPM whose file list claims path, as the rpmdb cataloger records it.
+func rpmOwning(name, ver, path string) syftPkg.Package {
+	p := syftPkg.Package{
+		Name:      name,
+		Version:   ver,
+		Type:      syftPkg.RpmPkg,
+		Locations: file.NewLocationSet(file.NewLocation("/var/lib/rpm/rpmdb.sqlite")),
+		Metadata:  syftPkg.RpmDBEntry{Name: name, Version: ver, Files: []syftPkg.RpmFileRecord{{Path: path}}},
+	}
+	p.SetID()
+	return p
+}
+
+// binaryAt is a package the binary classifier found at path, with the CPE it emits.
+func binaryAt(name, ver, path string) syftPkg.Package {
+	p := syftPkg.Package{
+		Name:      name,
+		Version:   ver,
+		Type:      syftPkg.BinaryPkg,
+		Locations: file.NewLocationSet(file.NewLocation(path)),
+		CPEs:      []cpe.CPE{cpe.Must("cpe:2.3:a:f5:nginx:"+ver+":*:*:*:*:*:*:*", cpe.GeneratedSource)},
+	}
+	p.SetID()
+	return p
+}
+
+// fromSBOM builds grype packages the way ScanSBOM does, from an SBOM without
+// explicit relationships so FromPackages derives ownership from the RPM file lists.
+func fromSBOM(d *distro.Distro, syftPkgs ...syftPkg.Package) []*pkg.Package {
+	return pkg.FromPackages(syftPkgs, nil, pkg.SynthesisConfig{Distro: pkg.DistroConfig{Override: d}})
+}
+
+func names(pkgs []*pkg.Package) []string {
+	var out []string
+	for _, p := range pkgs {
+		out = append(out, string(p.Type)+":"+p.Name)
+	}
+	return out
+}
+
+func TestWithoutEpoch(t *testing.T) {
+	for in, want := range map[string]string{
+		"2:1.26.3-16.el10_3.3": "1.26.3-16.el10_3.3",
+		"1.26.3":               "1.26.3",
+		"":                     "",
+		"a:1.0":                "a:1.0",
+		":1.0":                 ":1.0",
+	} {
+		assert.Equal(t, want, withoutEpoch(in), in)
+	}
+}
+
+func TestRemovePackagesByOverlap(t *testing.T) {
+	rhel := distro.New(distro.RedHat, "10.1", "")
+	alpine := distro.New(distro.Alpine, "3.20", "")
+
+	tests := []struct {
+		name string
+		dist *distro.Distro
+		pkgs []syftPkg.Package
+		want []string
+	}{
+		{
+			name: "binary owned by an RPM with an epoch is dropped",
+			dist: rhel,
+			pkgs: []syftPkg.Package{rpmOwning("nginx", "2:1.26.3-16.el10_3.3", nginxPath), binaryAt("nginx", "1.26.3", nginxPath)},
+			want: []string{"rpm:nginx"},
+		},
+		{
+			name: "binary owned by the RPM is dropped (no epoch)",
+			dist: rhel,
+			pkgs: []syftPkg.Package{rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), binaryAt("nginx", "1.26.3", nginxPath)},
+			want: []string{"rpm:nginx"},
+		},
+		{
+			name: "binary at a path the RPM does not own is kept",
+			dist: rhel,
+			pkgs: []syftPkg.Package{rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), binaryAt("nginx", "1.26.3", "/opt/nginx/sbin/nginx")},
+			want: []string{"rpm:nginx", "binary:nginx"},
+		},
+		{
+			name: "binary of a different version than its owner is kept",
+			dist: rhel,
+			pkgs: []syftPkg.Package{rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), binaryAt("nginx", "1.30.7", nginxPath)},
+			want: []string{"rpm:nginx", "binary:nginx"},
+		},
+		{
+			name: "binary is dropped even when the distro feed is not comprehensive",
+			dist: alpine,
+			pkgs: []syftPkg.Package{rpmOwning("nginx", "1.26.3-r0", nginxPath), binaryAt("nginx", "1.26.3", nginxPath)},
+			want: []string{"rpm:nginx"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := removePackagesByOverlap(fromSBOM(tt.dist, tt.pkgs...))
+			assert.ElementsMatch(t, tt.want, names(got))
+		})
+	}
+}
+
+// The case from the field: Red Hat's nginx 1.26.3-16.el10_3.3 carries the fix as a
+// backport, so the only finding left was the upstream NVD record matched by CPE against
+// the binary-cataloged copy of /usr/sbin/nginx, with a fix version (1.30.7) the RPM can
+// never reach. With CPE matching on, dropping the owned binary removes that finding.
+func TestScanPackages_RPMOwnedBinaryNoUpstreamCPEMatch(t *testing.T) {
+	provider := mock.VulnerabilityProvider(vulnerability.Vulnerability{
+		PackageName: "nginx",
+		Constraint:  version.MustGetConstraint("< 1.30.7", version.UnknownFormat),
+		Reference:   vulnerability.Reference{ID: "CVE-2026-123634", Namespace: "nvd:cpe"},
+		CPEs:        []cpe.CPE{cpe.Must("cpe:2.3:a:f5:nginx:*:*:*:*:*:*:*:*", "")},
+	})
+	rhel := distro.New(distro.RedHat, "10.1", "")
+	sbomPkgs := []syftPkg.Package{rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), binaryAt("nginx", "1.26.3", nginxPath)}
+
+	count := func(pkgs []*pkg.Package) int {
+		vm := grype.VulnerabilityMatcher{VulnerabilityProvider: provider, Matchers: getMatchers(false), NormalizeByCVE: true}
+		matches, _, err := vm.FindMatches(pkg.FromPtrs(pkgs), pkg.Context{Distro: rhel})
+		require.NoError(t, err)
+		return matches.Count()
+	}
+
+	require.Equal(t, 1, count(fromSBOM(rhel, sbomPkgs...)), "precondition: the owned binary matches the upstream CPE record")
+	assert.Equal(t, 0, count(removePackagesByOverlap(fromSBOM(rhel, sbomPkgs...))))
+}

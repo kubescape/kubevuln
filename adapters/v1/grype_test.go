@@ -30,7 +30,7 @@ func Test_grypeAdapter_Version(t *testing.T) {
 }
 
 func Test_grypeAdapter_resolveUseDefaultMatchers(t *testing.T) {
-	trusted := []string{"echo", "chainguard", "wolfi", "minimos"}
+	trusted := []string{"echo", "chainguard", "wolfi", "minimos", "redhat"}
 	echoDistro := &distro.Distro{Type: distro.Echo}
 	ubuntuDistro := &distro.Distro{Type: distro.Ubuntu}
 
@@ -48,6 +48,7 @@ func Test_grypeAdapter_resolveUseDefaultMatchers(t *testing.T) {
 		{name: "on + nil distro -> CPE matchers", mode: config.CVEMatchingOn, dist: nil, want: false},
 		{name: "adaptive + trusted distro -> default matchers", mode: config.CVEMatchingAdaptive, dist: echoDistro, want: true},
 		{name: "adaptive + untrusted distro -> CPE matchers", mode: config.CVEMatchingAdaptive, dist: ubuntuDistro, want: false},
+		{name: "adaptive + redhat distro -> default matchers", mode: config.CVEMatchingAdaptive, dist: &distro.Distro{Type: distro.RedHat}, want: true},
 		{name: "adaptive + nil distro -> CPE matchers", mode: config.CVEMatchingAdaptive, dist: nil, want: false},
 		{name: "unknown mode falls back to CPE matchers", mode: config.CVEMatchingMode("bogus"), dist: echoDistro, want: false},
 	}
