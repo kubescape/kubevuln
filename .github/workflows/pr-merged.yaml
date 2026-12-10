@@ -45,7 +45,7 @@ jobs:
       contents: write
       pull-requests: read
       attestations: write  # required by actions/attest in the shared workflow
-    uses: kubescape/workflows/.github/workflows/incluster-comp-pr-merged.yaml@b61b604ed57fe18a30a67f02a92e5a40f68ef920 # main (2026-11-03)
+    uses: kubescape/workflows/.github/workflows/incluster-comp-pr-merged.yaml@1d4c93ad482cc9b6498286c74b2fae3574430fbc # main (2026-11-03)
     with:
       IMAGE_NAME: quay.io/${{ github.repository_owner }}/kubevuln
       IMAGE_TAG: v0.3.${{ needs.reset-run-number.outputs.run-number }}
