@@ -538,13 +538,14 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 	logger.L().Debug("reading packages from SBOM", helpers.String("name", sbom.Name))
 	// Relationships are new in grype v0.121: they populate Package.RelatedPackages, which the
 	// apk/rpm/dpkg matchers use to suppress a finding already reported against the OS package
-	// owning the same files. Passing them matches what grype's own providers do.
-	packages := pkg.FromPtrs(pkg.FromCollection(s.Artifacts.Packages, s.Relationships, pkg.SynthesisConfig{
+	// owning the same files. Passing them matches what grype's own providers do, and so does
+	// dropping the packages an OS package owns before matching (see removePackagesByOverlap).
+	packages := pkg.FromPtrs(removePackagesByOverlap(pkg.FromCollection(s.Artifacts.Packages, s.Relationships, pkg.SynthesisConfig{
 		GenerateMissingCPEs: false,
 		Distro: pkg.DistroConfig{
 			Override:    dist,
 			FixChannels: distro.DefaultFixChannels(),
-		}}))
+		}})))
 
 	pkgContext := pkg.Context{
 		Source: &s.Source,
