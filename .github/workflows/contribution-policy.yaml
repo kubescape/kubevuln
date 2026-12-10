@@ -36,6 +36,6 @@ jobs:
     steps:
       # Before activation, verify this pinned action commit is on kubescape/workflows main.
       # No checkout: contributor code is never executed by this privileged job.
-      - uses: kubescape/workflows/.github/actions/contribution-policy@b61b604ed57fe18a30a67f02a92e5a40f68ef920
+      - uses: kubescape/workflows/.github/actions/contribution-policy@1d4c93ad482cc9b6498286c74b2fae3574430fbc
         with:
           start: ${{ vars.CONTRIBUTION_POLICY_START }}
