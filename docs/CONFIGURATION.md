@@ -247,7 +247,7 @@ without failing the normal vulnerability scan.
 |--------|------|---------|-------------|
 | `listingURL` | string | `https://grype.anchore.io/databases` | Grype vulnerability database URL |
 | `cveMatchingMode` | string | `adaptive` | CPE matching policy: `off` (Grype defaults everywhere), `on` (aggressive CPE matching everywhere), or `adaptive` (CPE matching everywhere except trusted-vendor images, which fall back to Grype defaults). See [CVE Matching Mode](#cve-matching-mode). |
-| `trustedVendors` | []string | `["echo","chainguard","wolfi","minimos","redhat"]` | Distro identifiers (as recognised by Grype's distro detection) treated as trusted vendors in `adaptive` mode. Override to add/remove vendors without a release. Via `TRUSTEDVENDORS` env var, use a comma-separated list, e.g. `TRUSTEDVENDORS=echo,chainguard`. |
+| `trustedVendors` | []string | `["echo","chainguard","wolfi","minimos","redhat","centos","rockylinux","almalinux"]` | Distro identifiers (as recognised by Grype's distro detection) treated as trusted vendors in `adaptive` mode. Override to add/remove vendors without a release. Via `TRUSTEDVENDORS` env var, use a comma-separated list, e.g. `TRUSTEDVENDORS=echo,chainguard`. |
 | `useDefaultMatchers` | bool | `false` | **Deprecated**, kept for backward compatibility. Maps to `cveMatchingMode`: `true` -> `off`, `false` -> `on`. An explicit `cveMatchingMode` always wins. |
 
 #### Storage Options
@@ -369,7 +369,7 @@ without failing the normal vulnerability scan.
     "trustedVendors": {
       "type": "array",
       "items": { "type": "string" },
-      "default": ["echo", "chainguard", "wolfi", "minimos", "redhat"]
+      "default": ["echo", "chainguard", "wolfi", "minimos", "redhat", "centos", "rockylinux", "almalinux"]
     },
     "useDefaultMatchers": {
       "type": "boolean",
@@ -406,10 +406,15 @@ Syft parses the image's `/etc/os-release` into the SBOM, and Grype maps the
 release ID to a distro type. When that type is in `trustedVendors`, CPE
 matching is disabled for that scan and matching relies on the vendor's
 authoritative feed. The default set is `echo` (Echo.ai), `chainguard` and
-`wolfi` (Chainguard), `minimos` (Minimus), and `redhat` (RHEL and UBI images,
-whose `/etc/os-release` ID is `rhel`). Red Hat backports fixes into its own
-builds without changing the upstream version, so a CPE match against the
-upstream NVD record would report a fix version the RPM can never reach.
+`wolfi` (Chainguard), `minimos` (Minimus), `redhat` (RHEL and UBI images,
+whose `/etc/os-release` ID is `rhel`), and the RHEL rebuilds `centos`,
+`rockylinux` and `almalinux`, which Grype matches against Red Hat's feed. Red
+Hat backports fixes into its own builds without changing the upstream version,
+so a CPE match against the upstream NVD record would report a fix version the
+RPM can never reach. Red Hat's feed also lists unfixed vulnerabilities, so
+nothing is lost by turning CPE matching off. `oraclelinux` is not trusted by
+default: Oracle's feed only carries fixed advisories, so CPE matching is what
+surfaces a vulnerability Oracle has not patched yet.
 
 ### Backward compatibility
 

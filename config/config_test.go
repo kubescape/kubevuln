@@ -318,9 +318,12 @@ func TestLoadConfigTrustedVendors(t *testing.T) {
 	c, err := LoadConfig("testdata")
 	assert.NoError(t, err)
 	assert.Equal(t, defaultTrustedVendors, c.TrustedVendors)
-	// RHEL/UBI images: Red Hat backports fixes without changing the upstream version, so
-	// CPE matches against NVD report fix versions the RPMs never reach.
-	assert.Contains(t, c.TrustedVendors, "redhat")
+	// RHEL/UBI and its rebuilds: Red Hat backports fixes without changing the upstream
+	// version, so CPE matches against NVD report fix versions the RPMs never reach.
+	for _, v := range []string{"redhat", "centos", "rockylinux", "almalinux"} {
+		assert.Contains(t, c.TrustedVendors, v)
+	}
+	assert.NotContains(t, c.TrustedVendors, "oraclelinux", "Oracle's feed lists fixed advisories only")
 
 	viper.Reset()
 	c, err = LoadConfig("testdata_matching/explicit_adaptive")

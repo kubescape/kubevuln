@@ -58,7 +58,12 @@ const (
 // distro detection) of vendors that maintain authoritative vulnerability feeds
 // already integrated into the Grype DB. For these images CPE name-fuzzing only
 // adds false positives, so adaptive mode falls back to Grype defaults.
-var defaultTrustedVendors = []string{"echo", "chainguard", "wolfi", "minimos", "redhat"}
+//
+// centos, rockylinux and almalinux are matched against Red Hat's feed (Grype aliases
+// them to rhel), which also lists unfixed vulnerabilities. Oracle Linux is left out on
+// purpose: its feed only carries fixed advisories, so CPE matching is the only way an
+// unpatched vulnerability shows up there.
+var defaultTrustedVendors = []string{"echo", "chainguard", "wolfi", "minimos", "redhat", "centos", "rockylinux", "almalinux"}
 
 // VEXSourceConfig describes one external VEX feed configured in clusterData.json
 // or, as a JSON array, in the VEXSOURCES environment variable.
