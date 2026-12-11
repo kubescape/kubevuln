@@ -1824,9 +1824,9 @@ const (
 	// they carry no sourceKind and their ignore rule carries no SourceKind either.
 	cloudExceptionImpactStatement = "Vulnerability was ignored by an exception policy"
 	// externalIgnoreImpactStatement covers an ignore that did not come from our exception
-	// machinery at all. Nothing produces one today, ApplySecurityExceptions being the only
-	// writer of IgnoredMatches and Grype being given no VEX documents or ignore rules, but
-	// consuming external VEX feeds (#387) is what would.
+	// machinery at all: a statement of an external VEX feed (#387), or one of the ignore
+	// rules the Grype adapter passes to Grype, such as the kernel-header rules that hide
+	// the matches kernel-header packages get through the upstream kernel (#1306).
 	externalIgnoreImpactStatement       = "Vulnerability was ignored by an external VEX document or scanner configuration"
 	securityExceptionAcceptedRiskAction = "A SecurityException accepted this vulnerability as an affected finding"
 )
