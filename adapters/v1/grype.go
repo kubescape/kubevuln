@@ -564,6 +564,26 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 	if err != nil {
 		return domain.CVEManifest{}, err
 	}
+	if g.matchingMode == config.CVEMatchingAdaptive && useDefaultMatchers {
+		// A trusted vendor's feed covers what its OS packages installed. A binary no
+		// OS package owns (a Node.js or Go binary copied into /usr/local/bin, a JDK
+		// unpacked from a tarball) is in no vendor feed, and only the stock matcher's
+		// CPE matching can find its vulnerabilities, as it does with grype's CLI
+		// defaults. Owned binaries stay without CPE matching.
+		if unowned := unownedBinaries(s.Artifacts.Packages, packages); len(unowned) > 0 {
+			cpeMatcher := grype.VulnerabilityMatcher{
+				VulnerabilityProvider: store,
+				Matchers:              []match.Matcher{stock.NewStockMatcher(stock.MatcherConfig{UseCPEs: true})},
+				NormalizeByCVE:        true,
+			}
+			unownedMatches, unownedIgnored, err := cpeMatcher.FindMatches(unowned, pkgContext)
+			if err != nil {
+				return domain.CVEManifest{}, err
+			}
+			remainingMatches.Merge(*unownedMatches)
+			ignoredMatches = append(ignoredMatches, unownedIgnored...)
+		}
+	}
 
 	imageMetadata, ok := s.Source.Metadata.(source.ImageMetadata)
 	if len(documents) > 0 && ok && (len(imageMetadata.Tags) > 0 || len(imageMetadata.RepoDigests) > 0) {

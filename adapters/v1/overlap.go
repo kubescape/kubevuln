@@ -7,6 +7,7 @@ import (
 	"github.com/anchore/grype/grype/distro"
 	"github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/syft/syft/artifact"
+	"github.com/anchore/syft/syft/file"
 	syftPkg "github.com/anchore/syft/syft/pkg"
 )
 
@@ -46,9 +47,11 @@ func excludeOwnedPackage(p *pkg.Package, owner *pkg.Package) bool {
 	// "python 3.9.2 (binary)" owned by "python3.9 3.9.2-1 (deb)".
 	// If the versions are not approximately the same, keep both. Unlike grype, the
 	// epoch is ignored: RHEL's nginx is "2:1.26.3-16.el10_3.3" while the binary
-	// classifier reports "1.26.3", and grype's plain prefix test keeps both.
+	// classifier reports "1.26.3", and grype's plain prefix test keeps both. Without
+	// the epoch, a plain prefix test would also take "1.2" for "1.26.3-16.el10_3.3",
+	// so the shorter version has to end where a component of the longer one ends.
 	ownerVersion, version := withoutEpoch(owner.Version), withoutEpoch(p.Version)
-	if !strings.HasPrefix(ownerVersion, version) && !strings.HasPrefix(version, ownerVersion) {
+	if !versionHasPrefix(ownerVersion, version) && !versionHasPrefix(version, ownerVersion) {
 		return false
 	}
 
@@ -60,6 +63,50 @@ func excludeOwnedPackage(p *pkg.Package, owner *pkg.Package) bool {
 
 	// Binary packages are dropped even for distros without a comprehensive feed.
 	return p.Type == syftPkg.BinaryPkg
+}
+
+// versionHasPrefix reports whether v starts with prefix and, if v is longer,
+// continues with a separator rather than a letter or digit: "1.26.3-16.el10"
+// starts with "1.26.3" and "1.26", not with "1.2".
+func versionHasPrefix(v, prefix string) bool {
+	if !strings.HasPrefix(v, prefix) {
+		return false
+	}
+	if prefix == "" || len(v) == len(prefix) {
+		return true
+	}
+	next := v[len(prefix)]
+	return !('0' <= next && next <= '9' || 'a' <= next && next <= 'z' || 'A' <= next && next <= 'Z')
+}
+
+// unownedBinaries returns the binary packages none of whose files an OS package
+// lists as its own. When no OS package lists its files (an SBOM without file
+// ownership data), an owned binary cannot be told apart, and it returns none.
+func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.Package {
+	owned := map[string]bool{}
+	if catalog != nil {
+		for p := range catalog.Enumerate() {
+			if !isOSPackageType(p.Type) {
+				continue
+			}
+			if owner, ok := p.Metadata.(syftPkg.FileOwner); ok {
+				for _, f := range owner.OwnedFiles() {
+					owned[f] = true
+				}
+			}
+		}
+	}
+	if len(owned) == 0 {
+		return nil
+	}
+	var unowned []pkg.Package
+	for _, p := range packages {
+		if p.Type != syftPkg.BinaryPkg || slices.ContainsFunc(p.Locations.ToUnorderedSlice(), func(l file.Location) bool { return owned[l.RealPath] }) {
+			continue
+		}
+		unowned = append(unowned, p)
+	}
+	return unowned
 }
 
 // withoutEpoch strips an RPM/deb style "N:" epoch prefix from a version.
@@ -105,7 +152,11 @@ func distroFeedIsComprehensive(d *distro.Distro) bool {
 }
 
 func isOSPackage(p *pkg.Package) bool {
-	switch p.Type {
+	return isOSPackageType(p.Type)
+}
+
+func isOSPackageType(t syftPkg.Type) bool {
+	switch t {
 	case syftPkg.DebPkg, syftPkg.RpmPkg, syftPkg.PortagePkg, syftPkg.AlpmPkg, syftPkg.ApkPkg:
 		return true
 	default:
