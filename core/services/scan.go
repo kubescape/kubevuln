@@ -312,6 +312,14 @@ func (s *ScanService) GenerateSBOM(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// with generation left to the node agent there is nothing to generate here: an SBOM
+	// that is not in storage is a failure, as it is in ScanCVE and ScanRegistry
+	if !s.sbomGeneration && sbom.Content == nil {
+		logger.L().Ctx(ctx).Warning("missing SBOM",
+			helpers.String("imageSlug", workload.ImageSlug))
+		_ = s.platform.ReportScanFailure(ctx, scanfailure.ScanFailureSBOMGeneration, scanfailure.ReasonUnexpected, domain.ErrMissingSBOM)
+		return &domain.ScanError{Reason: scanfailure.ReasonUnexpected, Err: domain.ErrMissingSBOM}
+	}
 
 	// do not treat a timed out or too-large SBOM as a successful scan — mirrors the same
 	// check in ScanCP/ScanCVE/ScanRegistry, which this flow had lost track of (see #540).
