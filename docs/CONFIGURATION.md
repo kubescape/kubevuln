@@ -457,7 +457,10 @@ the findings, even when it lists the CVE as `affected` for that package.
 The setting is part of `cveScannerVersion`: scans that ignore kernel-header
 matches add the `-ignore-kernel-headers` suffix to it. A CVE manifest is reused
 from the cache only when its version matches, so changing the setting causes
-the next scan of each image to compute its results again.
+the next scan of each image to compute its results again. The same happens
+once after upgrading to a kubevuln version with these rules, even if the
+setting is left at its default: manifests stored by earlier versions carry no
+suffix, so each image is scanned again on its next scan.
 
 ---
 
