@@ -421,9 +421,14 @@ A binary that no OS package owns (a Node.js or Go binary copied into
 `/usr/local/bin`, a JDK unpacked from a tarball) is in no vendor's feed. In a
 trusted-vendor scan, such binaries are still matched by CPE with the stock
 matcher, as Grype's CLI defaults do, while every other package keeps CPE
-matching off. A binary is unowned when none of its files is in an OS package's
-file list (`/usr/sbin/nginx` in the nginx RPM's, say). If the SBOM has no OS
-package file lists, no binary can be told unowned, and none is matched by CPE.
+matching off. A binary is unowned when it has a location and none of its
+locations is in an OS package's file list (`/usr/sbin/nginx` is in the nginx
+RPM's, say). That needs every file list: if an OS package that installed files
+(installed size above 0) has no file list in the SBOM, because syft could not
+read it from the package database or another tool left it out, or the SBOM
+has no file lists at all, no binary is treated as unowned and none is matched
+by CPE. Packages that installed nothing, such as `gpg-pubkey` or `basesystem`,
+need no list.
 
 ### Backward compatibility
 

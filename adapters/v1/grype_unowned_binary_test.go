@@ -35,6 +35,14 @@ func nodeBinaryAt(ver, path string) syftPkg.Package {
 	return p
 }
 
+// rpmWithoutFileList is an RPM that installed size bytes but whose file list the SBOM
+// does not have (syft drops it when it cannot read it from the RPM database).
+func rpmWithoutFileList(name, ver string, size int) syftPkg.Package {
+	p := syftPkg.Package{Name: name, Version: ver, Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: name, Version: ver, Size: size}}
+	p.SetID()
+	return p
+}
+
 // rhelSBOM is the SBOM kubevuln stores for a RHEL 9.4 image holding pkgs.
 func rhelSBOM(t *testing.T, pkgs ...syftPkg.Package) domain.SBOM {
 	t.Helper()
@@ -97,10 +105,30 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesByCPE(t *testing.T) {
 	t.Run("without RPM file lists, no binary is matched by CPE", func(t *testing.T) {
 		// Owned and unowned binaries cannot be told apart, so the trusted vendor's
 		// feed is relied on, as #1304 intended.
-		bare := syftPkg.Package{Name: "bash", Version: "5.1.8-9.el9", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "bash", Version: "5.1.8-9.el9"}}
-		bare.SetID()
-		s := rhelSBOM(t, bare, nodeBinaryAt("18.0.0", "/usr/local/bin/node"))
+		s := rhelSBOM(t, rpmWithoutFileList("bash", "5.1.8-9.el9", 7_738_000), nodeBinaryAt("18.0.0", "/usr/local/bin/node"))
 		require.Equal(t, found, scanIDs(t, config.CVEMatchingOn, s), "precondition: the binary reaches the matchers")
 		assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, s))
+	})
+	t.Run("with one RPM's file list missing, no binary is matched by CPE", func(t *testing.T) {
+		// bash lists its files, but the nodejs RPM that installed /usr/bin/node has
+		// none in the SBOM: the binary may be Red Hat's backported build.
+		s := rhelSBOM(t, bash, rpmWithoutFileList("nodejs", "1:16.20.2-8.el9", 52_000_000), nodeBinaryAt("18.0.0", "/usr/bin/node"))
+		require.Equal(t, found, scanIDs(t, config.CVEMatchingOn, s), "precondition: the binary reaches the matchers")
+		assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, s))
+	})
+
+	t.Run("a binary without a location is not matched by CPE", func(t *testing.T) {
+		nowhere := nodeBinaryAt("18.0.0", "/usr/local/bin/node")
+		nowhere.Locations = file.NewLocationSet()
+		nowhere.SetID()
+		s := rhelSBOM(t, bash, nowhere)
+		require.Equal(t, found, scanIDs(t, config.CVEMatchingOn, s), "precondition: the binary reaches the matchers")
+		assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, s))
+	})
+
+	t.Run("an RPM that installed nothing needs no file list", func(t *testing.T) {
+		// basesystem and gpg-pubkey own no files: installed size 0.
+		s := rhelSBOM(t, bash, rpmWithoutFileList("basesystem", "11-13.el9", 0), nodeBinaryAt("18.0.0", "/usr/local/bin/node"))
+		assert.Equal(t, found, scanIDs(t, config.CVEMatchingAdaptive, s))
 	})
 }

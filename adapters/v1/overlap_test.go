@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/anchore/grype/grype"
@@ -103,9 +104,17 @@ func TestUnownedBinaries(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, "/opt/nginx/sbin/nginx", got[0].Locations.ToSlice()[0].RealPath)
 
-	bare := syftPkg.Package{Name: "nginx", Version: "1.26.3-16.el10_3.3", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "nginx"}}
-	bare.SetID()
-	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(bare, unowned), pkg.FromPtrs(fromSBOM(rhel, bare, unowned))), "no file lists: none can be told unowned")
+	listless := syftPkg.Package{Name: "openssl", Version: "3.2.2-6.el10", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "openssl", Size: 1_900_000}}
+	listless.SetID()
+	partial := append(slices.Clone(syftPkgs), listless)
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(partial...), packages), "an RPM that installed files has no list: the inventory is incomplete")
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(listless, unowned), pkg.FromPtrs(fromSBOM(rhel, listless, unowned))), "no file lists: none can be told unowned")
+	noMetadata := syftPkg.Package{Name: "zlib", Version: "1.2.11-40.el9", Type: syftPkg.RpmPkg}
+	noMetadata.SetID()
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), noMetadata)...), packages), "an RPM without database metadata: ownership unknown")
+	empty := syftPkg.Package{Name: "basesystem", Version: "11-13.el9", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "basesystem"}}
+	empty.SetID()
+	assert.Len(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), empty)...), packages), 1, "an RPM that installed nothing needs no list")
 	assert.Empty(t, unownedBinaries(nil, packages))
 }
 

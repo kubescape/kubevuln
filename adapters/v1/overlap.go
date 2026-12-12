@@ -79,21 +79,26 @@ func versionHasPrefix(v, prefix string) bool {
 	return !('0' <= next && next <= '9' || 'a' <= next && next <= 'z' || 'A' <= next && next <= 'Z')
 }
 
-// unownedBinaries returns the binary packages none of whose files an OS package
-// lists as its own. When no OS package lists its files (an SBOM without file
-// ownership data), an owned binary cannot be told apart, and it returns none.
+// unownedBinaries returns the binary packages that demonstrably no OS package owns:
+// each has a location, and none of its locations is in an OS package's file list.
+// That only holds when the file lists are the whole ownership inventory, so it
+// returns none when one of them is missing (see osPackageFiles) or no OS package
+// lists any file.
 func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.Package {
+	if catalog == nil {
+		return nil
+	}
 	owned := map[string]bool{}
-	if catalog != nil {
-		for p := range catalog.Enumerate() {
-			if !isOSPackageType(p.Type) {
-				continue
-			}
-			if owner, ok := p.Metadata.(syftPkg.FileOwner); ok {
-				for _, f := range owner.OwnedFiles() {
-					owned[f] = true
-				}
-			}
+	for p := range catalog.Enumerate() {
+		if !isOSPackageType(p.Type) {
+			continue
+		}
+		files, complete := osPackageFiles(p.Metadata)
+		if !complete {
+			return nil
+		}
+		for _, f := range files {
+			owned[f] = true
 		}
 	}
 	if len(owned) == 0 {
@@ -101,12 +106,44 @@ func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.
 	}
 	var unowned []pkg.Package
 	for _, p := range packages {
-		if p.Type != syftPkg.BinaryPkg || slices.ContainsFunc(p.Locations.ToUnorderedSlice(), func(l file.Location) bool { return owned[l.RealPath] }) {
+		if p.Type != syftPkg.BinaryPkg {
+			continue
+		}
+		locations := p.Locations.ToUnorderedSlice()
+		if len(locations) == 0 || slices.ContainsFunc(locations, func(l file.Location) bool { return l.RealPath == "" || owned[l.RealPath] }) {
 			continue
 		}
 		unowned = append(unowned, p)
 	}
 	return unowned
+}
+
+// osPackageFiles returns the files an OS package's database entry lists, and whether
+// that list is the package's whole inventory. It is when it is not empty, or when the
+// package installed nothing (installed size 0, like gpg-pubkey or basesystem). An empty
+// list with a non-zero installed size was not recorded: syft drops a package's list when
+// it cannot read it from the package database, and other SBOM tools may leave lists out.
+// Metadata that is not a package database entry says nothing about ownership, except an
+// .rpm file lying in the image, which installed nothing.
+func osPackageFiles(metadata any) (files []string, complete bool) {
+	var size int
+	switch m := metadata.(type) {
+	case syftPkg.RpmDBEntry:
+		files, size = m.OwnedFiles(), m.Size
+	case syftPkg.DpkgDBEntry:
+		files, size = m.OwnedFiles(), m.InstalledSize
+	case syftPkg.ApkDBEntry:
+		files, size = m.OwnedFiles(), m.InstalledSize
+	case syftPkg.AlpmDBEntry:
+		files, size = m.OwnedFiles(), m.Size
+	case syftPkg.PortageEntry:
+		files, size = m.OwnedFiles(), m.InstalledSize
+	case syftPkg.RpmArchive:
+		return nil, true
+	default:
+		return nil, false
+	}
+	return files, len(files) > 0 || size == 0
 }
 
 // withoutEpoch strips an RPM/deb style "N:" epoch prefix from a version.
