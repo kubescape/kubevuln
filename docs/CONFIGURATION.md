@@ -249,6 +249,7 @@ without failing the normal vulnerability scan.
 | `cveMatchingMode` | string | `adaptive` | CPE matching policy: `off` (Grype defaults everywhere), `on` (aggressive CPE matching everywhere), or `adaptive` (CPE matching everywhere except trusted-vendor images, which fall back to Grype defaults). See [CVE Matching Mode](#cve-matching-mode). |
 | `trustedVendors` | []string | `["echo","chainguard","wolfi","minimos","redhat","centos","rockylinux","almalinux"]` | Distro identifiers (as recognised by Grype's distro detection) treated as trusted vendors in `adaptive` mode. Override to add/remove vendors without a release. Via `TRUSTEDVENDORS` env var, use a comma-separated list, e.g. `TRUSTEDVENDORS=echo,chainguard`. |
 | `useDefaultMatchers` | bool | `false` | **Deprecated**, kept for backward compatibility. Maps to `cveMatchingMode`: `true` -> `off`, `false` -> `on`. An explicit `cveMatchingMode` always wins. |
+| `matchUpstreamKernelHeaders` | bool | `false` | Report the matches that kernel-header packages (`linux-libc-dev`, `linux-headers-*`, `linux-kbuild-*`, `kernel-headers`) get through the upstream kernel source package. Off by default, like the Grype CLI's `match-upstream-kernel-headers`. See [Kernel-header packages](#kernel-header-packages). |
 
 #### Storage Options
 
@@ -375,6 +376,10 @@ without failing the normal vulnerability scan.
       "type": "boolean",
       "default": false
     },
+    "matchUpstreamKernelHeaders": {
+      "type": "boolean",
+      "default": false
+    },
     "vexGeneration": {
       "type": "boolean",
       "default": false
@@ -429,6 +434,40 @@ When `adaptive` mode downgrades a scan to a trusted vendor's feed, the CVE
 manifest is annotated with `kubescape.io/cve-matching-mode` and
 `kubescape.io/vendor-trusted-match`, so the backend/UI can explain why two
 similar images may show different vulnerability counts.
+
+### Kernel-header packages
+
+Debian and Ubuntu build `linux-libc-dev`, `linux-headers-*` and `linux-kbuild-*`
+from the `linux` source package, and RHEL-like distros build `kernel-headers`
+from `kernel`. Grype matches these packages indirectly, through their upstream
+source package, against every kernel CVE, although they ship headers and build
+tooling rather than kernel code. An image that only has `linux-libc-dev`
+because a compiler toolchain pulled it in can get hundreds of such findings.
+
+By default kubevuln ignores these matches with the same rules the Grype CLI
+uses. They are listed in the CVE manifest's `ignoredMatches`, each with the rule
+that ignored it, instead of in `matches`. Set `matchUpstreamKernelHeaders: true`
+(or `MATCHUPSTREAMKERNELHEADERS=true`) to report them as findings again, the
+equivalent of Grype's `match-upstream-kernel-headers: true`.
+
+A match is ignored only when all its evidence comes through the upstream source
+package. Matches found directly against these packages stay findings, including
+when the same CVE is also filed against the source package. Grype merges the two
+records into one match, and here kubevuln differs from the Grype CLI: the CLI
+ignores such a merged match because one of its records is indirect, which hides
+the direct one too. kubevuln reports it, with both records in its
+`matchDetails`.
+
+An external VEX document does not move an ignored kernel-header match back to
+the findings, even when it lists the CVE as `affected` for that package.
+
+The setting is part of `cveScannerVersion`: scans that ignore kernel-header
+matches add the `-ignore-kernel-headers` suffix to it. A CVE manifest is reused
+from the cache only when its version matches, so changing the setting causes
+the next scan of each image to compute its results again. The same happens
+once after upgrading to a kubevuln version with these rules, even if the
+setting is left at its default: manifests stored by earlier versions carry no
+suffix, so each image is scanned again on its next scan.
 
 ---
 

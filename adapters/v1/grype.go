@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/grype/grype/presenter/models"
 	"github.com/anchore/grype/grype/vulnerability"
+	syftPkg "github.com/anchore/syft/syft/pkg"
 	"github.com/anchore/syft/syft/source"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -81,6 +83,11 @@ type GrypeAdapter struct {
 	trustedVendors    map[distro.Type]bool
 	updating          bool
 	updateChan        chan struct{}
+
+	// matchUpstreamKernelHeaders keeps the kernel-header matches that the Grype CLI hides
+	// by default (its match-upstream-kernel-headers option). See ignoreRules.
+	matchUpstreamKernelHeaders bool
+
 	// scans counts the scans running against the current store. A scan holds the lock
 	// only to take the store and join this group, so a store swap never waits on a scan,
 	// and neither does anything else that takes the lock, such as Ready; the swap
@@ -120,6 +127,17 @@ func NewGrypeAdapter(listingURL string, matchingMode config.CVEMatchingMode, tru
 		dbLoader:       DefaultVulnerabilityDBLoader{},
 		scans:          &sync.WaitGroup{},
 	}
+	return g
+}
+
+// WithMatchUpstreamKernelHeaders sets whether kernel-header packages keep the matches
+// they get through the upstream kernel source package, which the Grype CLI ignores by
+// default. It changes Version, so it should be called during initialization, before the
+// adapter scans or reports its version.
+func (g *GrypeAdapter) WithMatchUpstreamKernelHeaders(enabled bool) *GrypeAdapter {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.matchUpstreamKernelHeaders = enabled
 	return g
 }
 
@@ -516,6 +534,7 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 
 	g.mu.RLock()
 	store, status, scans := g.store, g.dbStatus, g.scans
+	ignoreRules := g.ignoreRules()
 	if store == nil || status == nil || status.Error != nil {
 		g.mu.RUnlock()
 		return domain.CVEManifest{}, domain.ErrInitVulnDB
@@ -564,6 +583,8 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 	if err != nil {
 		return domain.CVEManifest{}, err
 	}
+	remainingMatches, kernelHeaderIgnoredMatches := applyKernelHeaderRules(remainingMatches, ignoreRules)
+	ignoredMatches = append(kernelHeaderIgnoredMatches, ignoredMatches...)
 
 	imageMetadata, ok := s.Source.Metadata.(source.ImageMetadata)
 	if len(documents) > 0 && ok && (len(imageMetadata.Tags) > 0 || len(imageMetadata.RepoDigests) > 0) {
@@ -572,13 +593,7 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 			helpers.Int("documents", len(documents)),
 		)
 
-		remainingMatches, ignoredMatches, err = vexbatch.Apply(
-			documents,
-			&pkgContext,
-			remainingMatches,
-			ignoredMatches,
-			nil,
-		)
+		remainingMatches, ignoredMatches, err = applyExternalVEX(documents, &pkgContext, remainingMatches, ignoredMatches)
 		if err != nil {
 			return domain.CVEManifest{}, err
 		}
@@ -714,9 +729,110 @@ func checkDBDirWritable(dir string) error {
 	return nil
 }
 
-// Version returns Grype's version which is used to tag CVE manifests
+// ignoreLinuxKernelHeaders are the rules the Grype CLI adds unless
+// match-upstream-kernel-headers is set. Kernel-header packages (linux-libc-dev and
+// friends) are built from the kernel source package, so they match every kernel CVE
+// indirectly through it, although they ship no kernel code. Grype defines these rules in
+// its CLI, not in the library, so a library user has to pass them itself. Copied from
+// grype v0.121.0, cmd/grype/cli/commands/root.go; keep them in sync when bumping grype.
+// kubevuln applies them through applyKernelHeaderRules, which keeps a match that also
+// has direct evidence, unlike the CLI.
+//
+// The names are regular expressions that Grype anchors as ^name$. None of them has a
+// top-level alternation, so they are not affected by anchore/grype#3974.
+var ignoreLinuxKernelHeaders = []match.IgnoreRule{
+	{Package: match.IgnoreRulePackage{Name: "kernel-headers", UpstreamName: "kernel", Type: string(syftPkg.RpmPkg)}, MatchType: match.ExactIndirectMatch},
+	{Package: match.IgnoreRulePackage{Name: "linux(-.*)?-headers-.*", UpstreamName: "linux.*", Type: string(syftPkg.DebPkg)}, MatchType: match.ExactIndirectMatch},
+	{Package: match.IgnoreRulePackage{Name: "linux-libc-dev", UpstreamName: "linux", Type: string(syftPkg.DebPkg)}, MatchType: match.ExactIndirectMatch},
+	{Package: match.IgnoreRulePackage{Name: "linux-kbuild-.*", UpstreamName: "linux.*", Type: string(syftPkg.DebPkg)}, MatchType: match.ExactIndirectMatch},
+}
+
+// kernelHeadersIgnoredVersionSuffix marks the scanner version of results computed with
+// ignoreLinuxKernelHeaders. Results computed without them carry no suffix, so they keep
+// the version that manifests stored before these rules existed already have, and such
+// manifests are never reused for scans that ignore kernel-header matches.
+const kernelHeadersIgnoredVersionSuffix = "-ignore-kernel-headers"
+
+// ignoreRules returns the kernel-header rules applied to the matches, or none when
+// matchUpstreamKernelHeaders is set. The caller holds g.mu.
+func (g *GrypeAdapter) ignoreRules() []match.IgnoreRule {
+	if g.matchUpstreamKernelHeaders {
+		return nil
+	}
+	return slices.Clone(ignoreLinuxKernelHeaders)
+}
+
+// kernelHeaderIgnoreFilter applies the kernel-header rules only to a match whose details
+// are all indirect matches through the upstream kernel package.
+//
+// Grype merges the records of one vulnerability for one package into a single match, so
+// a CVE filed both against linux-libc-dev itself and against the linux source package
+// gives one match with a direct and an indirect detail. A rule with MatchType
+// ExactIndirectMatch applies when any detail is indirect, so given to Grype's matcher, as
+// the CLI does, it would ignore the whole match, direct evidence included. A match with
+// any other detail stays a finding here: the direct record says the header package
+// itself is affected.
+type kernelHeaderIgnoreFilter []match.IgnoreRule
+
+func (f kernelHeaderIgnoreFilter) IgnoreMatch(m match.Match) []match.IgnoreRule {
+	if len(m.Details) == 0 {
+		return nil
+	}
+	for _, d := range m.Details {
+		if d.Type != match.ExactIndirectMatch {
+			return nil
+		}
+	}
+	var applied []match.IgnoreRule
+	for _, rule := range f {
+		applied = append(applied, rule.IgnoreMatch(m)...)
+	}
+	return applied
+}
+
+// applyKernelHeaderRules moves the matches that rules ignore, see kernelHeaderIgnoreFilter,
+// from matches to the returned ignored matches. It runs after Grype's matcher, so on the
+// matches already normalized by CVE; the rules check only the package and the match
+// type, which normalization does not change.
+func applyKernelHeaderRules(matches *match.Matches, rules []match.IgnoreRule) (*match.Matches, []match.IgnoredMatch) {
+	if len(rules) == 0 {
+		return matches, nil
+	}
+	kept, ignored := match.ApplyIgnoreFilters(matches.Sorted(), kernelHeaderIgnoreFilter(rules))
+	remaining := match.NewMatches(kept...)
+	return &remaining, ignored
+}
+
+// applyExternalVEX applies external VEX documents to the matches Grype kept, after its
+// ignore rules ran. The matches the ignore rules removed are left out of the VEX
+// processor: given no VEX ignore rules, it moves an ignored match back to the results
+// when a document says the product is affected or under investigation, which would undo
+// the kernel-header rules whenever a vendor feed lists a kernel CVE as affected for
+// kernel-headers. The Grype CLI never does that by default either, because it passes the
+// VEX processor rules for fixed and not_affected only. The ignored matches keep the order
+// the CLI gives them: those of the ignore rules first, then those of the VEX documents.
+func applyExternalVEX(
+	documents []vexbatch.Document,
+	pkgContext *pkg.Context,
+	remainingMatches *match.Matches,
+	ignoredMatches []match.IgnoredMatch,
+) (*match.Matches, []match.IgnoredMatch, error) {
+	remainingMatches, vexIgnoredMatches, err := vexbatch.Apply(documents, pkgContext, remainingMatches, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return remainingMatches, append(slices.Clip(ignoredMatches), vexIgnoredMatches...), nil
+}
+
+// Version returns Grype's version which is used to tag CVE manifests. It includes every
+// setting that changes the results, since the cache reuses a manifest of the same version.
 func (g *GrypeAdapter) Version() string {
 	v := tools.PackageVersion("github.com/anchore/grype")
 	v += "-matching-" + string(g.matchingMode)
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if !g.matchUpstreamKernelHeaders {
+		v += kernelHeadersIgnoredVersionSuffix
+	}
 	return v
 }
