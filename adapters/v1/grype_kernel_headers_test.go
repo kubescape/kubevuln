@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/anchore/grype/grype/match"
 	"github.com/anchore/grype/grype/version"
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/anchore/grype/grype/vulnerability/mock"
@@ -66,16 +67,22 @@ func kernelTestSBOM(t *testing.T) domain.SBOM {
 	return domain.SBOM{Name: "example/kernel@" + kernelTestImageDigest, Content: &content}
 }
 
-func kernelTestAdapter(matchUpstreamKernelHeaders bool) *GrypeAdapter {
-	vuln := func(id, packageName string) vulnerability.Vulnerability {
-		return vulnerability.Vulnerability{
-			PackageName: packageName,
-			Constraint:  version.MustGetConstraint("< 6.1.200-1", version.DebFormat),
-			Reference:   vulnerability.Reference{ID: id, Namespace: kernelTestNamespace},
-		}
+func kernelTestVuln(id, packageName string) vulnerability.Vulnerability {
+	return vulnerability.Vulnerability{
+		PackageName: packageName,
+		Constraint:  version.MustGetConstraint("< 6.1.200-1", version.DebFormat),
+		Reference:   vulnerability.Reference{ID: id, Namespace: kernelTestNamespace},
 	}
+}
+
+func kernelTestAdapter(matchUpstreamKernelHeaders bool) *GrypeAdapter {
+	return kernelTestAdapterWith(matchUpstreamKernelHeaders,
+		kernelTestVuln(kernelCVE, "linux"), kernelTestVuln(libcDevCVE, "linux-libc-dev"))
+}
+
+func kernelTestAdapterWith(matchUpstreamKernelHeaders bool, vulns ...vulnerability.Vulnerability) *GrypeAdapter {
 	g := NewGrypeAdapter("", config.CVEMatchingOff, nil).WithMatchUpstreamKernelHeaders(matchUpstreamKernelHeaders)
-	g.store = mock.VulnerabilityProvider(vuln(kernelCVE, "linux"), vuln(libcDevCVE, "linux-libc-dev"))
+	g.store = mock.VulnerabilityProvider(vulns...)
 	g.dbStatus = &vulnerability.ProviderStatus{From: "test-db"}
 	return g
 }
@@ -111,6 +118,36 @@ func TestGrypeAdapter_ScanSBOM_KernelHeaders(t *testing.T) {
 		// a Grype rule carries a package, so cache reconciliation must not mistake it for
 		// a SecurityException suppression and restore the match
 		assert.Equal(t, got.Content, RestoreSuppressedMatches(got.Content))
+	})
+
+	// The same CVE filed against linux-libc-dev and against linux gives Grype one match
+	// with a direct and an indirect detail. The Grype CLI ignores the whole match because
+	// one detail is indirect; kubevuln keeps it, since the direct record is evidence
+	// against the header package itself.
+	t.Run("kept when the same CVE also matches directly", func(t *testing.T) {
+		g := kernelTestAdapterWith(false,
+			kernelTestVuln(kernelCVE, "linux"), kernelTestVuln(kernelCVE, "linux-libc-dev"))
+		got, err := g.ScanSBOM(context.Background(), kernelTestSBOM(t))
+		require.NoError(t, err)
+
+		matches, ignored := findingKeys(got.Content)
+		assert.ElementsMatch(t, []findingKey{
+			{kernelCVE, "linux-libc-dev"},
+			{kernelCVE, "linux-perf"},
+		}, matches)
+		assert.Empty(t, ignored)
+
+		var types []string
+		for _, m := range got.Content.Matches {
+			if m.Artifact.Name != "linux-libc-dev" {
+				continue
+			}
+			for _, d := range m.MatchDetails {
+				types = append(types, d.Type)
+			}
+		}
+		assert.ElementsMatch(t, []string{string(match.ExactDirectMatch), string(match.ExactIndirectMatch)}, types,
+			"one merged finding that keeps both records")
 	})
 
 	t.Run("reported when matchUpstreamKernelHeaders is set", func(t *testing.T) {

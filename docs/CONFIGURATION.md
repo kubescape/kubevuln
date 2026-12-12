@@ -446,10 +446,17 @@ because a compiler toolchain pulled it in can get hundreds of such findings.
 
 By default kubevuln ignores these matches with the same rules the Grype CLI
 uses. They are listed in the CVE manifest's `ignoredMatches`, each with the rule
-that ignored it, instead of in `matches`. Matches found directly against these
-packages are not affected. Set `matchUpstreamKernelHeaders: true` (or
-`MATCHUPSTREAMKERNELHEADERS=true`) to report them as findings again, the
+that ignored it, instead of in `matches`. Set `matchUpstreamKernelHeaders: true`
+(or `MATCHUPSTREAMKERNELHEADERS=true`) to report them as findings again, the
 equivalent of Grype's `match-upstream-kernel-headers: true`.
+
+A match is ignored only when all its evidence comes through the upstream source
+package. Matches found directly against these packages stay findings, including
+when the same CVE is also filed against the source package. Grype merges the two
+records into one match, and here kubevuln differs from the Grype CLI: the CLI
+ignores such a merged match because one of its records is indirect, which hides
+the direct one too. kubevuln reports it, with both records in its
+`matchDetails`.
 
 An external VEX document does not move an ignored kernel-header match back to
 the findings, even when it lists the CVE as `affected` for that package.
