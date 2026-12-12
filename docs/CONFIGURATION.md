@@ -412,9 +412,23 @@ whose `/etc/os-release` ID is `rhel`), and the RHEL rebuilds `centos`,
 Hat backports fixes into its own builds without changing the upstream version,
 so a CPE match against the upstream NVD record would report a fix version the
 RPM can never reach. Red Hat's feed also lists unfixed vulnerabilities, so
-nothing is lost by turning CPE matching off. `oraclelinux` is not trusted by
-default: Oracle's feed only carries fixed advisories, so CPE matching is what
-surfaces a vulnerability Oracle has not patched yet.
+nothing is lost by turning CPE matching off for what its RPMs installed.
+`oraclelinux` is not trusted by default: Oracle's feed only carries fixed
+advisories, so CPE matching is what surfaces a vulnerability Oracle has not
+patched yet.
+
+A binary that no OS package owns (a Node.js or Go binary copied into
+`/usr/local/bin`, a JDK unpacked from a tarball) is in no vendor's feed. In a
+trusted-vendor scan, such binaries are still matched by CPE with the stock
+matcher, as Grype's CLI defaults do, while every other package keeps CPE
+matching off. A binary is unowned when it has a location and none of its
+locations is in an OS package's file list (`/usr/sbin/nginx` is in the nginx
+RPM's, say). That needs every file list: if an OS package that installed files
+(installed size above 0) has no file list in the SBOM, because syft could not
+read it from the package database or another tool left it out, or the SBOM
+has no file lists at all, no binary is treated as unowned and none is matched
+by CPE. Packages that installed nothing, such as `gpg-pubkey` or `basesystem`,
+need no list.
 
 ### Backward compatibility
 

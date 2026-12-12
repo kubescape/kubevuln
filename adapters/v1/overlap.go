@@ -7,6 +7,7 @@ import (
 	"github.com/anchore/grype/grype/distro"
 	"github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/syft/syft/artifact"
+	"github.com/anchore/syft/syft/file"
 	syftPkg "github.com/anchore/syft/syft/pkg"
 )
 
@@ -46,9 +47,11 @@ func excludeOwnedPackage(p *pkg.Package, owner *pkg.Package) bool {
 	// "python 3.9.2 (binary)" owned by "python3.9 3.9.2-1 (deb)".
 	// If the versions are not approximately the same, keep both. Unlike grype, the
 	// epoch is ignored: RHEL's nginx is "2:1.26.3-16.el10_3.3" while the binary
-	// classifier reports "1.26.3", and grype's plain prefix test keeps both.
+	// classifier reports "1.26.3", and grype's plain prefix test keeps both. Without
+	// the epoch, a plain prefix test would also take "1.2" for "1.26.3-16.el10_3.3",
+	// so the shorter version has to end where a component of the longer one ends.
 	ownerVersion, version := withoutEpoch(owner.Version), withoutEpoch(p.Version)
-	if !strings.HasPrefix(ownerVersion, version) && !strings.HasPrefix(version, ownerVersion) {
+	if !versionHasPrefix(ownerVersion, version) && !versionHasPrefix(version, ownerVersion) {
 		return false
 	}
 
@@ -60,6 +63,87 @@ func excludeOwnedPackage(p *pkg.Package, owner *pkg.Package) bool {
 
 	// Binary packages are dropped even for distros without a comprehensive feed.
 	return p.Type == syftPkg.BinaryPkg
+}
+
+// versionHasPrefix reports whether v starts with prefix and, if v is longer,
+// continues with a separator rather than a letter or digit: "1.26.3-16.el10"
+// starts with "1.26.3" and "1.26", not with "1.2".
+func versionHasPrefix(v, prefix string) bool {
+	if !strings.HasPrefix(v, prefix) {
+		return false
+	}
+	if prefix == "" || len(v) == len(prefix) {
+		return true
+	}
+	next := v[len(prefix)]
+	return !('0' <= next && next <= '9' || 'a' <= next && next <= 'z' || 'A' <= next && next <= 'Z')
+}
+
+// unownedBinaries returns the binary packages that demonstrably no OS package owns:
+// each has a location, and none of its locations is in an OS package's file list.
+// That only holds when the file lists are the whole ownership inventory, so it
+// returns none when one of them is missing (see osPackageFiles) or no OS package
+// lists any file.
+func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.Package {
+	if catalog == nil {
+		return nil
+	}
+	owned := map[string]bool{}
+	for p := range catalog.Enumerate() {
+		if !isOSPackageType(p.Type) {
+			continue
+		}
+		files, complete := osPackageFiles(p.Metadata)
+		if !complete {
+			return nil
+		}
+		for _, f := range files {
+			owned[f] = true
+		}
+	}
+	if len(owned) == 0 {
+		return nil
+	}
+	var unowned []pkg.Package
+	for _, p := range packages {
+		if p.Type != syftPkg.BinaryPkg {
+			continue
+		}
+		locations := p.Locations.ToUnorderedSlice()
+		if len(locations) == 0 || slices.ContainsFunc(locations, func(l file.Location) bool { return l.RealPath == "" || owned[l.RealPath] }) {
+			continue
+		}
+		unowned = append(unowned, p)
+	}
+	return unowned
+}
+
+// osPackageFiles returns the files an OS package's database entry lists, and whether
+// that list is the package's whole inventory. It is when it is not empty, or when the
+// package installed nothing (installed size 0, like gpg-pubkey or basesystem). An empty
+// list with a non-zero installed size was not recorded: syft drops a package's list when
+// it cannot read it from the package database, and other SBOM tools may leave lists out.
+// Metadata that is not a package database entry says nothing about ownership, except an
+// .rpm file lying in the image, which installed nothing.
+func osPackageFiles(metadata any) (files []string, complete bool) {
+	var size int
+	switch m := metadata.(type) {
+	case syftPkg.RpmDBEntry:
+		files, size = m.OwnedFiles(), m.Size
+	case syftPkg.DpkgDBEntry:
+		files, size = m.OwnedFiles(), m.InstalledSize
+	case syftPkg.ApkDBEntry:
+		files, size = m.OwnedFiles(), m.InstalledSize
+	case syftPkg.AlpmDBEntry:
+		files, size = m.OwnedFiles(), m.Size
+	case syftPkg.PortageEntry:
+		files, size = m.OwnedFiles(), m.InstalledSize
+	case syftPkg.RpmArchive:
+		return nil, true
+	default:
+		return nil, false
+	}
+	return files, len(files) > 0 || size == 0
 }
 
 // withoutEpoch strips an RPM/deb style "N:" epoch prefix from a version.
@@ -105,7 +189,11 @@ func distroFeedIsComprehensive(d *distro.Distro) bool {
 }
 
 func isOSPackage(p *pkg.Package) bool {
-	switch p.Type {
+	return isOSPackageType(p.Type)
+}
+
+func isOSPackageType(t syftPkg.Type) bool {
+	switch t {
 	case syftPkg.DebPkg, syftPkg.RpmPkg, syftPkg.PortagePkg, syftPkg.AlpmPkg, syftPkg.ApkPkg:
 		return true
 	default:

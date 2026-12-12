@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/anchore/grype/grype"
@@ -70,6 +71,53 @@ func TestWithoutEpoch(t *testing.T) {
 	}
 }
 
+func TestVersionHasPrefix(t *testing.T) {
+	for _, tt := range []struct {
+		v, prefix string
+		want      bool
+	}{
+		{"1.26.3-16.el10_3.3", "1.26.3", true},
+		{"1.26.3", "1.26.3", true},
+		{"1.26.3-16.el10_3.3", "1.26", true},
+		{"1.26.3.1", "1.26.3", true},
+		{"1.26.3+build", "1.26.3", true},
+		{"1.26.3~rc1", "1.26.3", true},
+		{"1.26.3_p1", "1.26.3", true},
+		{"1.26.3", "", true},
+		{"1.26.3-16.el10_3.3", "1.2", false},
+		{"1.26.3", "1.26.30", false},
+		{"1.26.3rc1", "1.26.3", false},
+		{"1.30.7", "1.26.3", false},
+	} {
+		assert.Equal(t, tt.want, versionHasPrefix(tt.v, tt.prefix), "%q has prefix %q", tt.v, tt.prefix)
+	}
+}
+
+func TestUnownedBinaries(t *testing.T) {
+	rhel := distro.New(distro.RedHat, "9.4", "")
+	owned := binaryAt("nginx", "1.30.7", nginxPath) // kept by removePackagesByOverlap: another version
+	unowned := binaryAt("nginx", "1.30.7", "/opt/nginx/sbin/nginx")
+	syftPkgs := []syftPkg.Package{rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), owned, unowned}
+	packages := pkg.FromPtrs(removePackagesByOverlap(fromSBOM(rhel, syftPkgs...)))
+
+	got := unownedBinaries(syftPkg.NewCollection(syftPkgs...), packages)
+	require.Len(t, got, 1)
+	assert.Equal(t, "/opt/nginx/sbin/nginx", got[0].Locations.ToSlice()[0].RealPath)
+
+	listless := syftPkg.Package{Name: "openssl", Version: "3.2.2-6.el10", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "openssl", Size: 1_900_000}}
+	listless.SetID()
+	partial := append(slices.Clone(syftPkgs), listless)
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(partial...), packages), "an RPM that installed files has no list: the inventory is incomplete")
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(listless, unowned), pkg.FromPtrs(fromSBOM(rhel, listless, unowned))), "no file lists: none can be told unowned")
+	noMetadata := syftPkg.Package{Name: "zlib", Version: "1.2.11-40.el9", Type: syftPkg.RpmPkg}
+	noMetadata.SetID()
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), noMetadata)...), packages), "an RPM without database metadata: ownership unknown")
+	empty := syftPkg.Package{Name: "basesystem", Version: "11-13.el9", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "basesystem"}}
+	empty.SetID()
+	assert.Len(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), empty)...), packages), 1, "an RPM that installed nothing needs no list")
+	assert.Empty(t, unownedBinaries(nil, packages))
+}
+
 func TestRemovePackagesByOverlap(t *testing.T) {
 	rhel := distro.New(distro.RedHat, "10.1", "")
 	alpine := distro.New(distro.Alpine, "3.20", "")
@@ -102,6 +150,12 @@ func TestRemovePackagesByOverlap(t *testing.T) {
 			name: "binary of a different version than its owner is kept",
 			dist: rhel,
 			pkgs: []syftPkg.Package{rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), binaryAt("nginx", "1.30.7", nginxPath)},
+			want: []string{"rpm:nginx", "binary:nginx"},
+		},
+		{
+			name: "binary whose version is only a string prefix of its owner's is kept",
+			dist: rhel,
+			pkgs: []syftPkg.Package{rpmOwning("nginx", "2:1.26.3-16.el10_3.3", nginxPath), binaryAt("nginx", "1.2", nginxPath)},
 			want: []string{"rpm:nginx", "binary:nginx"},
 		},
 		{
