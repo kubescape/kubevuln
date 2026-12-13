@@ -3,6 +3,7 @@ package v1
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/anchore/grype/grype"
 	"github.com/anchore/grype/grype/distro"
@@ -116,6 +117,31 @@ func TestUnownedBinaries(t *testing.T) {
 	empty.SetID()
 	assert.Len(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), empty)...), packages), 1, "an RPM that installed nothing needs no list")
 	assert.Empty(t, unownedBinaries(nil, packages))
+}
+
+// Collection.Enumerate sends on an unbuffered channel while it holds the collection's read
+// lock. If unownedBinaries stopped reading at the first RPM without a file list, the
+// enumerating goroutine would block on its next send and keep the lock, so a later Add,
+// which takes the write lock, would never return.
+func TestUnownedBinariesDrainsTheEnumerationWhenAFileListIsMissing(t *testing.T) {
+	listless := syftPkg.Package{Name: "openssl", Version: "3.2.2-6.el10", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "openssl", Size: 1_900_000}}
+	listless.SetID()
+	// The RPMs are enumerated in the order they were added: two are left after the
+	// one without a list.
+	catalog := syftPkg.NewCollection(listless, rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), rpmOwning("bash", "5.2.26-6.el10", "/usr/bin/bash"))
+
+	require.Empty(t, unownedBinaries(catalog, nil))
+
+	added := make(chan struct{})
+	go func() {
+		catalog.Add(binaryAt("nginx", "1.30.7", "/opt/nginx/sbin/nginx"))
+		close(added)
+	}()
+	select {
+	case <-added:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the enumeration was abandoned: its goroutine still holds the collection's lock")
+	}
 }
 
 func TestRemovePackagesByOverlap(t *testing.T) {

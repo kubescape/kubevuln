@@ -89,19 +89,24 @@ func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.
 		return nil
 	}
 	owned := map[string]bool{}
+	inventoryComplete := true
+	// Read the enumeration to its end even once a list is missing: Enumerate sends on an
+	// unbuffered channel and holds the collection's read lock until it is drained, so
+	// leaving the loop early would leak its goroutine and the collection with it.
 	for p := range catalog.Enumerate() {
-		if !isOSPackageType(p.Type) {
+		if !inventoryComplete || !isOSPackageType(p.Type) {
 			continue
 		}
 		files, complete := osPackageFiles(p.Metadata)
 		if !complete {
-			return nil
+			inventoryComplete = false
+			continue
 		}
 		for _, f := range files {
 			owned[f] = true
 		}
 	}
-	if len(owned) == 0 {
+	if !inventoryComplete || len(owned) == 0 {
 		return nil
 	}
 	var unowned []pkg.Package
