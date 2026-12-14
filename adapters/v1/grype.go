@@ -769,9 +769,8 @@ var ignoreLinuxKernelHeaders = []match.IgnoreRule{
 }
 
 // kernelHeadersIgnoredVersionSuffix marks the scanner version of results computed with
-// ignoreLinuxKernelHeaders. Results computed without them carry no suffix, so they keep
-// the version that manifests stored before these rules existed already have, and such
-// manifests are never reused for scans that ignore kernel-header matches.
+// ignoreLinuxKernelHeaders. Results computed without them carry no kernel-header
+// suffix, so manifests from one setting cannot be reused for the other.
 const kernelHeadersIgnoredVersionSuffix = "-ignore-kernel-headers"
 
 // ignoreRules returns the kernel-header rules applied to the matches, or none when
@@ -845,11 +844,15 @@ func applyExternalVEX(
 	return remainingMatches, append(slices.Clip(ignoredMatches), vexIgnoredMatches...), nil
 }
 
+// Increment when Kubevuln's matching policy changes results without a change
+// to the Grype version, vulnerability database, or configured matching mode.
+const grypeMatchingPolicyRevision = "1"
+
 // Version returns Grype's version which is used to tag CVE manifests. It includes every
 // setting that changes the results, since the cache reuses a manifest of the same version.
 func (g *GrypeAdapter) Version() string {
 	v := tools.PackageVersion("github.com/anchore/grype")
-	v += "-matching-" + string(g.matchingMode)
+	v += "-matching-" + string(g.matchingMode) + "-policy-" + grypeMatchingPolicyRevision
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	if !g.matchUpstreamKernelHeaders {
