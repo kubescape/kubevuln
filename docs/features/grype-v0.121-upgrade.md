@@ -57,7 +57,9 @@ matched the upstream NVD record with a fix version the backported RPM never reac
 result of `pkg.FromCollection`: a port of grype's own unexported step from `pkg.Provide`,
 which drops packages an OS package owns before matching. It differs from grype in one way:
 the version comparison ignores an RPM/deb epoch, so `2:1.26.3-16.el10_3.3` still owns the
-binary `1.26.3`. The pinned-DB fixtures scan to the same results with it. Re-check the port
+binary `1.26.3`. Without the epoch a plain prefix test would also take `1.2` for
+`1.26.3-16.el10_3.3`, so the shorter version has to end where a component of the longer
+one ends (`versionHasPrefix`). The pinned-DB fixtures scan to the same results with it. Re-check the port
 against grype's `removePackagesByOverlap` / `excludePackage` on every grype upgrade.
 
 ## Source resolution is pinned to one provider
