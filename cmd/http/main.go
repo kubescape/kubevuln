@@ -174,7 +174,8 @@ func main() {
 	if err != nil {
 		logger.L().Ctx(ctx).Fatal("SBOM reuse configuration error", helpers.Error(err))
 	}
-	cveAdapter := v1.NewGrypeAdapter(c.ListingURL, c.CVEMatchingMode, c.TrustedVendors)
+	cveAdapter := v1.NewGrypeAdapter(c.ListingURL, c.CVEMatchingMode, c.TrustedVendors).
+		WithMatchUpstreamKernelHeaders(c.MatchUpstreamKernelHeaders)
 
 	// SecurityException CRD integration requires storage and riskAcceptance RBAC
 	var seRepo ports.SecurityExceptionRepository

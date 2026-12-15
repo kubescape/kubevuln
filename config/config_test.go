@@ -659,3 +659,34 @@ func TestLoadConfigVEXSourcesEnvInvalid(t *testing.T) {
 		})
 	}
 }
+
+// matchUpstreamKernelHeaders is off by default, like the Grype CLI's
+// match-upstream-kernel-headers, and can be turned on from the file or the environment.
+func TestLoadConfigMatchUpstreamKernelHeaders(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		viper.Reset()
+		c, err := LoadConfig("testdata")
+		require.NoError(t, err)
+		assert.False(t, c.MatchUpstreamKernelHeaders)
+	})
+	t.Run("file", func(t *testing.T) {
+		viper.Reset()
+		c, err := LoadConfig("testdata_kernel_headers")
+		require.NoError(t, err)
+		assert.True(t, c.MatchUpstreamKernelHeaders)
+	})
+	t.Run("env", func(t *testing.T) {
+		viper.Reset()
+		t.Setenv("MATCHUPSTREAMKERNELHEADERS", "true")
+		c, err := LoadConfig("testdata")
+		require.NoError(t, err)
+		assert.True(t, c.MatchUpstreamKernelHeaders)
+	})
+	t.Run("env overrides file", func(t *testing.T) {
+		viper.Reset()
+		t.Setenv("MATCHUPSTREAMKERNELHEADERS", "false")
+		c, err := LoadConfig("testdata_kernel_headers")
+		require.NoError(t, err)
+		assert.False(t, c.MatchUpstreamKernelHeaders)
+	})
+}

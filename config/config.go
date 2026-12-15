@@ -98,6 +98,10 @@ type Config struct {
 	TrustedVendors          []string          `mapstructure:"trustedVendors"` // distro slugs trusted in adaptive mode; empty/unset reverts to defaultTrustedVendors
 	VexGeneration           bool              `mapstructure:"vexGeneration"`
 	VEXSources              []VEXSourceConfig `mapstructure:"vexSources"`
+
+	// MatchUpstreamKernelHeaders keeps the matches kernel-header packages get through the
+	// upstream kernel, which the Grype CLI ignores by default (match-upstream-kernel-headers).
+	MatchUpstreamKernelHeaders bool `mapstructure:"matchUpstreamKernelHeaders"`
 }
 
 // LoadConfig reads configuration from file or environment variables.
@@ -130,6 +134,7 @@ func LoadConfig(path string) (Config, error) {
 	v.SetDefault("vexGeneration", false)
 	v.SetDefault("namespace", "kubescape")
 	v.SetDefault("scanEmbeddedSBOMs", false)
+	v.SetDefault("matchUpstreamKernelHeaders", false)
 	// NB: cveMatchingMode is intentionally NOT given a viper default. viper
 	// reports SetDefault keys as "set" via IsSet, which would defeat the
 	// presence detection used below for backward compatibility. The default
