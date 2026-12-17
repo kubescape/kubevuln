@@ -21,5 +21,5 @@ jobs:
     uses: kubescape/workflows/.github/workflows/incluster-comp-pr-created.yaml@0d732db0e33667b8e3b652179c00076ba0219d76 # main (2026-09-16)
     with:
       CGO_ENABLED: 0
-      GO_VERSION: "1.26.11"
+      GO_VERSION: "1.26.12"
     secrets: inherit
