@@ -1690,10 +1690,11 @@ func (s *ScanService) getOrCreateSBOM(ctx context.Context, workload domain.ScanC
 			return domain.SBOM{}, &domain.ScanError{Reason: ReasonRateLimitExceeded, Err: domain.ErrTooManyRequests}
 		}
 
-		// create SBOM, retrying on 429 rate-limit errors before activating the circuit-breaker.
-		sbom, err := tools.RetryWithBackoff(workerCtx, "sbom_generation", tools.Default429RetryConfig(), tools.IsRateLimitError, func(ctx context.Context) (domain.SBOM, error) {
-			return s.sbomCreator.CreateSBOM(ctx, workload.ImageSlug, workload.ImageHash, workload.ImageTagNormalized, opts)
-		})
+		// create SBOM. A 429 is retried by the adapters, around the registry pull itself
+		// (source_resolution, on top of go-containerregistry's own retries); another round
+		// here multiplied those into 27 pulls of a rate-limited image before the circuit
+		// breaker opened, each one holding a scan worker and the pull semaphore.
+		sbom, err := s.sbomCreator.CreateSBOM(workerCtx, workload.ImageSlug, workload.ImageHash, workload.ImageTagNormalized, opts)
 		s.checkCreateSBOM(err, rateLimitCacheKey(workload))
 		if err != nil {
 			reason := classifySBOMError(err)
