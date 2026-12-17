@@ -142,6 +142,11 @@ that, nothing from `docker/docker` is linked and govulncheck reports no vulnerab
 module still appears as `// indirect` in `go.mod` through other dependencies; that is harmless,
 because govulncheck in binary mode only looks at linked packages.
 
+Since then the advisory database added GO-2026-6905: a panic in `github.com/blakesmith/ar` on a
+negative member size. It has no fixed version, so the `govulncheck` job stays red. Only Syft's
+deb-archive cataloger uses that package. Syft does not select it for image scans, and recovers
+panics raised by a parser.
+
 The upgrade also **resolves [#854](https://github.com/kubescape/kubevuln/issues/854)**: Syft
 v1.42.3 pulled `github.com/nwaples/rardecode` v1.1.3, whose unfixed RAR-decoder DoS
 (CVE-2025-11579) was reachable from both SBOM paths. v1.55.0 drops v1 entirely and leaves only
