@@ -1,7 +1,10 @@
 package vexvalidate
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -425,5 +428,159 @@ func TestValidate_IdentityAlongsideABlankValue_Passes(t *testing.T) {
 	sub := `{"@context": "https://openvex.dev/ns/v0.2.0", "statements": [{"vulnerability": {"name": "CVE-1"}, "products": [{"@id": "pkg:oci/x", "subcomponents": [{"identifiers": {"cpe22": "   ", "purl": "pkg:deb/a"}}]}], "status": "fixed"}]}`
 	if err := Validate([]byte(sub)); err != nil {
 		t.Fatalf("a real purl alongside a blank one identifies the subcomponent, got: %v", err)
+	}
+}
+
+func loadValidCSAFDocument(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile("../csafresolve/testdata/redhat-cve-2024-3094.json")
+	if err != nil {
+		t.Fatalf("reading CSAF test fixture: %v", err)
+	}
+	return data
+}
+
+func mutateCSAFDocument(t *testing.T, mutate func(map[string]any)) []byte {
+	t.Helper()
+	data := loadValidCSAFDocument(t)
+	var envelope map[string]any
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		t.Fatalf("unmarshaling CSAF test fixture: %v", err)
+	}
+	mutate(envelope)
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("marshaling mutated CSAF document: %v", err)
+	}
+	return out
+}
+
+func TestValidateCSAF_ValidDocument_Passes(t *testing.T) {
+	data := loadValidCSAFDocument(t)
+	if err := ValidateCSAF(data); err != nil {
+		t.Fatalf("expected valid CSAF 2.0 advisory to pass, got: %v", err)
+	}
+}
+
+func TestValidateCSAF_InvalidInputs_Rejected(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{
+			name: "nil input",
+			data: nil,
+			want: "parsing JSON",
+		},
+		{
+			name: "empty input",
+			data: []byte{},
+			want: "parsing JSON",
+		},
+		{
+			name: "non-JSON input",
+			data: []byte(`not json at all`),
+			want: "parsing JSON",
+		},
+		{
+			name: "truncated JSON",
+			data: []byte(`{"document": {"tracking":`),
+			want: "parsing JSON",
+		},
+		{
+			name: "empty JSON object",
+			data: []byte(`{}`),
+			want: "invalid CSAF document",
+		},
+		{
+			name: "invalid CSAF category",
+			data: []byte(`{"document":{"category":"not-csaf"}}`),
+			want: "invalid CSAF document",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateCSAF(tt.data)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tt.name)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("expected error containing %q, got: %v", tt.want, err)
+			}
+		})
+	}
+}
+
+func TestValidateCSAF_MalformedArrays_Rejected(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{
+			name: "null entry in revision_history",
+			mutate: func(envelope map[string]any) {
+				doc := envelope["document"].(map[string]any)
+				tracking := doc["tracking"].(map[string]any)
+				tracking["revision_history"] = []any{nil}
+			},
+			want: "tracking.revision_history contains null entry",
+		},
+		{
+			name: "null entry alongside valid revision_history entry",
+			mutate: func(envelope map[string]any) {
+				doc := envelope["document"].(map[string]any)
+				tracking := doc["tracking"].(map[string]any)
+				existing := tracking["revision_history"].([]any)
+				tracking["revision_history"] = append(existing, nil)
+			},
+			want: "tracking.revision_history contains null entry",
+		},
+		{
+			name: "null entry in vulnerabilities",
+			mutate: func(envelope map[string]any) {
+				envelope["vulnerabilities"] = []any{nil}
+			},
+			want: "vulnerabilities contains null entry",
+		},
+		{
+			name: "null entry alongside valid vulnerability",
+			mutate: func(envelope map[string]any) {
+				existing := envelope["vulnerabilities"].([]any)
+				envelope["vulnerabilities"] = append(existing, nil)
+			},
+			want: "vulnerabilities contains null entry",
+		},
+		{
+			name: "non-array revision_history",
+			mutate: func(envelope map[string]any) {
+				doc := envelope["document"].(map[string]any)
+				tracking := doc["tracking"].(map[string]any)
+				tracking["revision_history"] = "not-an-array"
+			},
+			want: "parsing JSON",
+		},
+		{
+			name: "non-array vulnerabilities",
+			mutate: func(envelope map[string]any) {
+				envelope["vulnerabilities"] = map[string]any{"cve": "CVE-2024-3094"}
+			},
+			want: "parsing JSON",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := mutateCSAFDocument(t, tt.mutate)
+			err := ValidateCSAF(doc)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tt.name)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("expected error containing %q, got: %v", tt.want, err)
+			}
+		})
 	}
 }
