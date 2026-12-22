@@ -212,11 +212,10 @@ func TestGrypeAdapter_Version_KernelHeaders(t *testing.T) {
 	matching := NewGrypeAdapter("", config.CVEMatchingAdaptive, nil).WithMatchUpstreamKernelHeaders(true)
 
 	// The cache reuses a manifest only for the same version, so the two settings must
-	// differ. Matching upstream kernel headers is what kubevuln did before the rules
-	// existed, so that setting keeps the old version and its cached manifests stay valid.
+	// differ even though both carry the same matching mode and policy revision.
 	assert.NotEqual(t, ignoring.Version(), matching.Version())
 	assert.Equal(t, matching.Version()+kernelHeadersIgnoredVersionSuffix, ignoring.Version())
-	assert.Regexp(t, `-matching-adaptive$`, matching.Version())
+	assert.Contains(t, matching.Version(), "-matching-adaptive-policy-"+grypeMatchingPolicyRevision)
 }
 
 func TestGrypeAdapter_ignoreRules(t *testing.T) {
