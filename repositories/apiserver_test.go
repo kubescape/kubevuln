@@ -2671,7 +2671,38 @@ func TestAPIServerStore_StoreCVESummaryStub_retryExhausted_transientError(t *tes
 	a := newFakeAPIServerStore("kubescape", clientset.SpdxV1beta1())
 	err = a.StoreCVESummaryStub(ctx, helpersv1.UnsupportedSchema)
 	require.True(t, apierrors.IsConflict(err))
-	require.Equal(t, retry.DefaultRetry.Steps, updateCalls)
+	require.Equal(t, storageWriteAttempts, updateCalls)
+}
+
+func TestAPIServerStore_StoreCVESummaryStub_recreatesDeletedSummary(t *testing.T) {
+	workload := domain.ScanCommand{
+		Wlid:          "wlid://cluster-aaa/namespace-anyNamespaceJob/job-anyJob",
+		ContainerName: "anyJobContName",
+	}
+	ctx := context.WithValue(context.TODO(), domain.WorkloadKey{}, workload)
+	ctx = context.WithValue(ctx, domain.TimestampKey{}, int64(1734957372))
+
+	resourceName, err := GetCVESummaryK8sResourceName(ctx)
+	require.NoError(t, err)
+	ns, err := GetCVESummaryK8sResourceNamespace(ctx)
+	require.NoError(t, err)
+
+	clientset := newFakeStorageClientset()
+	var createCalls int
+	clientset.PrependReactor("create", "vulnerabilitymanifestsummaries", func(k8stesting.Action) (bool, runtime.Object, error) {
+		createCalls++
+		if createCalls == 1 {
+			// the summary that is in the way here is gone by the time of the read
+			return true, nil, apierrors.NewAlreadyExists(schema.GroupResource{Resource: "vulnerabilitymanifestsummaries"}, resourceName)
+		}
+		return false, nil, nil
+	})
+	a := newFakeAPIServerStore("kubescape", clientset.SpdxV1beta1())
+	require.NoError(t, a.StoreCVESummaryStub(ctx, helpersv1.UnsupportedSchema))
+
+	stored, err := a.StorageClient.VulnerabilityManifestSummaries(ns).Get(context.Background(), resourceName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, helpersv1.UnsupportedSchema, stored.Annotations[helpersv1.StatusMetadataKey])
 }
 
 func TestAPIServerStore_StoreVEX_transientError(t *testing.T) {
