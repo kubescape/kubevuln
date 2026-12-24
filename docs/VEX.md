@@ -257,6 +257,10 @@ built from a partial set understates that. Leaving the previous document in plac
 when the set was known complete, is better than replacing it with a weaker claim. So the
 two can briefly disagree until the next complete scan.
 
+A manifest stored that way carries the annotation `kubescape.io/vex-pending`. The next
+`ScanCVE` or `ScanRegistry` cache hit with a complete set publishes the document even if the
+suppression set did not change, and then removes the annotation.
+
 The cache-hit path adds a further rule for the same reason. The manifest is persisted on the
 looser condition `exceptionsComplete || !hasRemovals`, so a transient `SecurityException`
 list failure cannot look like a deletion and wipe suppression from a stored manifest.

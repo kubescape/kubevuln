@@ -3826,11 +3826,15 @@ func TestScanCVE_NoSBOMRegeneration_OnCacheHit(t *testing.T) {
 // is a no-op that keeps nothing.
 type vexRecordingCVERepository struct {
 	ports.CVERepository
-	vexCalls []domain.CVEManifest
+	vexCalls    []domain.CVEManifest
+	storeVEXErr error
 }
 
 func (v *vexRecordingCVERepository) StoreVEX(ctx context.Context, cve domain.CVEManifest, cvep domain.CVEManifest, withRelevancy bool) error {
 	v.vexCalls = append(v.vexCalls, cve)
+	if v.storeVEXErr != nil {
+		return v.storeVEXErr
+	}
 	return v.CVERepository.StoreVEX(ctx, cve, cvep, withRelevancy)
 }
 
@@ -3997,6 +4001,108 @@ func TestScanService_ScanCVE_CacheHit_DegradedAdditiveSkipsVEX(t *testing.T) {
 	require.Len(t, stored.Content.IgnoredMatches, 1, "the additive change is still persisted to the manifest")
 
 	assert.Empty(t, repo.vexCalls, "but no VEX document is published from a partial exception set")
+}
+
+// A manifest stored from an incomplete exception set has no VEX document, or an outdated one.
+// The next complete lookup has to publish it even when it suppresses exactly what is already
+// stored (#1336). Each case is a series of scans of one image against the API-server store,
+// so everything after the first scan is a cache hit on what storage returned.
+func TestScanService_CacheHit_PublishesVEXOwedByIncompleteLookup(t *testing.T) {
+	type scan struct {
+		exceptions   domain.CVEExceptions
+		lookupErr    error
+		storeVEXErr  error
+		scanCP       bool // reconcile the way ScanCP does, which leaves the image's document alone
+		wantVEXCalls int  // in total, after this scan
+	}
+	ignoreA := exceptionPolicyForTest("CVE-A")
+	for _, tc := range []struct {
+		name        string
+		scans       []scan
+		wantIgnored bool
+	}{
+		{name: "failed lookup, then an empty set", scans: []scan{
+			{lookupErr: errors.New("backend unreachable"), wantVEXCalls: 0},
+			{wantVEXCalls: 1},
+			{wantVEXCalls: 1},
+		}},
+		{name: "failed lookup, then a set that suppresses", wantIgnored: true, scans: []scan{
+			{lookupErr: errors.New("backend unreachable"), wantVEXCalls: 0},
+			{exceptions: ignoreA, wantVEXCalls: 1},
+			{exceptions: ignoreA, wantVEXCalls: 1},
+		}},
+		{name: "partial lookup, then the same set", wantIgnored: true, scans: []scan{
+			{exceptions: ignoreA, lookupErr: domain.ErrExceptionsDegraded, wantVEXCalls: 0},
+			{exceptions: ignoreA, wantVEXCalls: 1},
+			{exceptions: ignoreA, wantVEXCalls: 1},
+		}},
+		{name: "partial lookup outdates a published document", wantIgnored: true, scans: []scan{
+			{wantVEXCalls: 1},
+			{exceptions: ignoreA, lookupErr: domain.ErrExceptionsDegraded, wantVEXCalls: 1},
+			{exceptions: ignoreA, wantVEXCalls: 2},
+			{exceptions: ignoreA, wantVEXCalls: 2},
+		}},
+		{name: "still incomplete, then an empty set", scans: []scan{
+			{lookupErr: errors.New("backend unreachable"), wantVEXCalls: 0},
+			{lookupErr: domain.ErrExceptionsDegraded, wantVEXCalls: 0},
+			{wantVEXCalls: 1},
+			{wantVEXCalls: 1},
+		}},
+		{name: "publishing fails once", scans: []scan{
+			{lookupErr: errors.New("backend unreachable"), wantVEXCalls: 0},
+			{storeVEXErr: errors.New("storage unavailable"), wantVEXCalls: 1},
+			{wantVEXCalls: 2},
+			{wantVEXCalls: 2},
+		}},
+		{name: "ScanCP stores the recovered set first", wantIgnored: true, scans: []scan{
+			{lookupErr: errors.New("backend unreachable"), wantVEXCalls: 0},
+			{exceptions: ignoreA, scanCP: true, wantVEXCalls: 0},
+			{exceptions: ignoreA, wantVEXCalls: 1},
+			{exceptions: ignoreA, wantVEXCalls: 1},
+		}},
+	} {
+		for _, flow := range []string{"ScanCVE", "ScanRegistry"} {
+			t.Run(flow+"/"+tc.name, func(t *testing.T) {
+				platform := &recordingPlatform{}
+				store := repositories.NewFakeAPIServerStorage("kubescape")
+				repo := &vexRecordingCVERepository{CVERepository: store}
+				scanner := &timestampTestScanner{dbVersion: "A", reportTime: reportTimeForTest()}
+				s, sbomVer, cveVer, dbVer, ctx := newScanCVETestServiceVEX(t, platform, repo, scanner, true)
+
+				for i, scan := range tc.scans {
+					platform.exceptions, platform.getExceptionsErr = scan.exceptions, scan.lookupErr
+					repo.storeVEXErr = scan.storeVEXErr
+					switch {
+					case scan.scanCP:
+						cached, err := repo.GetCVE(ctx, "imageSlug", sbomVer, cveVer, dbVer)
+						require.NoError(t, err)
+						_, _, _, err = s.reconcileCachedCVE(addTimestamp(ctx), cached, "imageSlug", false)
+						require.NoError(t, err)
+					case flow == "ScanRegistry":
+						require.NoError(t, s.ScanRegistry(ctx))
+					default:
+						require.NoError(t, s.ScanCVE(ctx))
+					}
+					assert.Equal(t, scan.wantVEXCalls, len(repo.vexCalls), "VEX writes after scan %d", i+1)
+				}
+				assert.Equal(t, 1, scanner.calls, "every scan after the first must be a cache hit")
+
+				document, err := store.StorageClient.OpenVulnerabilityExchangeContainers("kubescape").Get(ctx, "imageSlug", metav1.GetOptions{})
+				require.NoError(t, err, "the image must end up with a VEX document")
+				require.Len(t, document.Spec.Statements, 1)
+				wantStatus := v1beta1.Status("affected")
+				if tc.wantIgnored {
+					wantStatus = "not_affected"
+				}
+				assert.Equal(t, wantStatus, document.Spec.Statements[0].Status)
+				summary, err := store.GetCVESummary(ctx)
+				require.NoError(t, err)
+				for _, annotations := range []map[string]string{document.Annotations, summary.Annotations} {
+					assert.NotContains(t, annotations, "kubescape.io/vex-pending", "only the manifest carries the mark")
+				}
+			})
+		}
+	}
 }
 
 // getSBOM discards an SBOM that was rejected under limits which have since changed, so a

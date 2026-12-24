@@ -866,6 +866,7 @@ func (s *ScanService) storeFilteredCVE(ctx context.Context, cve domain.CVEManife
 	if !s.storage {
 		return nil
 	}
+	filteredCve.VEXPending = s.vexGeneration && !exceptionsComplete
 	if err := s.storeCVEAndSummary(ctx, filteredCve, domain.CVEManifest{}, false); err != nil {
 		return err
 	}
@@ -915,15 +916,18 @@ func resultStorageError(err error) error {
 // all was that the call had to be ported to each flow by hand.
 //
 // A failure is logged rather than returned. The CVE manifest is already stored at every
-// call site, so the scan result stands without the VEX document.
-func (s *ScanService) storeVEX(ctx context.Context, cve, cvep domain.CVEManifest, withRelevancy bool, imageSlug string) {
+// call site, so the scan result stands without the VEX document. The result reports whether
+// the document was stored.
+func (s *ScanService) storeVEX(ctx context.Context, cve, cvep domain.CVEManifest, withRelevancy bool, imageSlug string) bool {
 	if !s.vexGeneration {
-		return
+		return false
 	}
 	if err := s.cveRepository.StoreVEX(ctx, cve, cvep, withRelevancy); err != nil {
 		logger.L().Ctx(ctx).Warning("storing VEX", helpers.Error(err),
 			helpers.String("imageSlug", imageSlug))
+		return false
 	}
+	return true
 }
 
 // reconcileCachedCVE re-evaluates a CVE manifest retrieved from the cache (cve.Content
@@ -944,7 +948,8 @@ func (s *ScanService) storeVEX(ctx context.Context, cve, cvep domain.CVEManifest
 //
 // When storage is enabled and the filtered result's suppressions actually changed,
 // persists the updated manifest and, if publishVEX is true, republishes its VEX
-// document — subject to the removal-safety rule below. publishVEX lets ScanCP opt
+// document — subject to the removal-safety rule below. A document an earlier incomplete
+// set left owed (VEXPending) is published even without a change. publishVEX lets ScanCP opt
 // out: it republishes VEX later itself, once relevancy-filtered results are also
 // available, using the exceptionsComplete this call returns.
 // The workload summary is refreshed even when the image manifest is unchanged:
@@ -971,6 +976,7 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 				}
 			}
 			if exceptionsComplete || !hasRemovals {
+				filteredCve.VEXPending = s.vexGeneration && !exceptionsComplete || cve.VEXPending && !publishVEX
 				if err := s.cveRepository.StoreCVE(ctx, filteredCve, false); err != nil {
 					// not tagged as manifestStoreError: the image's manifest is already stored,
 					// only stale. Marking it would skip the image on every later pass and a
@@ -996,6 +1002,15 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 				// including ScanCP's later summary with freshly computed relevancy.
 				filteredCve = cachedCve
 				preserveRelevancy = true
+			}
+		} else if cve.VEXPending && publishVEX && exceptionsComplete {
+			// The suppressions are the ones already stored, but the scan that stored them
+			// could not publish them.
+			if s.storeVEX(ctx, filteredCve, filteredCve, false, imageSlug) {
+				filteredCve.VEXPending = false
+				if err := s.cveRepository.StoreCVE(ctx, filteredCve, false); err != nil {
+					return cve, filteredCve, exceptionsComplete, fmt.Errorf("storing cached CVE %q: %w", cve.Name, err)
+				}
 			}
 		}
 		err = s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy)
