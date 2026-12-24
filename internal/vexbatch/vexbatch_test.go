@@ -1,6 +1,9 @@
 package vexbatch
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/anchore/grype/grype/match"
@@ -9,6 +12,7 @@ import (
 	"github.com/anchore/grype/grype/vex/status"
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/anchore/syft/syft/source"
+	"github.com/kubescape/kubevuln/internal/vexvalidate"
 	"github.com/stretchr/testify/require"
 )
 
@@ -198,6 +202,39 @@ func TestApply_MixedFormats(t *testing.T) {
 		require.Equal(t, "CVE-2099-9999", remaining.GetByPkgID(libCryptoPackage.ID)[0].Vulnerability.Reference.ID)
 		require.Len(t, ignored, 2)
 	})
+}
+
+// product_status, and product_ids on a threat, are optional in CSAF. Grype v0.121.0 panics
+// without them.
+func TestApply_CSAFWithoutOptionalFields(t *testing.T) {
+	for name, vulnerabilityFields := range map[string]map[string]any{
+		"no product_status": {},
+		"impact threat without product_ids": {
+			"product_status": map[string]any{"known_not_affected": []string{"LIBCRYPTO3-3.0.8-r3"}},
+			"threats":        []any{map[string]any{"category": "impact", "details": "not reachable"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile("testdata/csaf.json")
+			require.NoError(t, err)
+			var advisory map[string]any
+			require.NoError(t, json.Unmarshal(data, &advisory))
+			vulnerabilityFields["cve"] = "CVE-2023-3817"
+			advisory["vulnerabilities"] = []any{vulnerabilityFields}
+			data, err = json.Marshal(advisory)
+			require.NoError(t, err)
+			require.NoError(t, vexvalidate.ValidateCSAF(data), "the advisory passes ingestion")
+			path := filepath.Join(t.TempDir(), "csaf.json")
+			require.NoError(t, os.WriteFile(path, data, 0o600))
+
+			matches := match.NewMatches(match.Match{
+				Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2023-3817"}},
+				Package:       pkg.Package{ID: "libcrypto3", PURL: testPURL},
+			})
+			_, _, err = Apply([]Document{{Format: FormatCSAF, Path: path}}, &pkg.Context{}, &matches, nil, nil)
+			require.ErrorContains(t, err, "panicked")
+		})
+	}
 }
 
 func TestNormalizeDocuments_DeduplicatesAndNormalizesFormats(t *testing.T) {
