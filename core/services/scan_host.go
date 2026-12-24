@@ -11,6 +11,8 @@ import (
 
 	"github.com/armosec/armoapi-go/scanfailure"
 	mapset "github.com/deckarep/golang-set/v2"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/kubevuln/core/domain"
 	"github.com/kubescape/kubevuln/core/ports"
@@ -99,25 +101,25 @@ func (s *ScanService) scanHostCP(ctx context.Context, parent domain.ScanCommand,
 	domain.UpdateScanPhase(ctx, "result_storage")
 	if s.storeFilteredSbom {
 		if err := s.sbomRepository.StoreSBOM(ctx, filtered, true); err != nil {
-			return s.hostScanFailure(ctx, scanfailure.ScanFailureBackendPost, scanfailure.ReasonSBOMStorageFailed, err)
+			logger.L().Ctx(ctx).Warning("storing filtered SBOM", helpers.Error(err),
+				helpers.String("instanceID", scan.InstanceID.GetStringFormatted()))
+			// no return, storing the filtered SBOM is not critical
 		}
 	}
-	if err := s.cveRepository.StoreCVE(ctx, stored, false); err != nil {
-		return s.hostScanFailure(ctx, scanfailure.ScanFailureBackendPost, scanfailure.ReasonResultUploadFailed, err)
+	persistenceErr := s.cveRepository.StoreCVE(ctx, stored, false)
+	if persistenceErr == nil {
+		persistenceErr = s.cveRepository.StoreCVE(ctx, storedRelevant, true)
 	}
-	if err := s.cveRepository.StoreCVE(ctx, storedRelevant, true); err != nil {
-		return s.hostScanFailure(ctx, scanfailure.ScanFailureBackendPost, scanfailure.ReasonResultUploadFailed, err)
-	}
-	if err := s.cveRepository.StoreCVESummary(ctx, stored, storedRelevant, true); err != nil {
-		return s.hostScanFailure(ctx, scanfailure.ScanFailureBackendPost, scanfailure.ReasonResultUploadFailed, err)
+	if persistenceErr == nil {
+		persistenceErr = s.cveRepository.StoreCVESummary(ctx, stored, storedRelevant, true)
 	}
 	// VEX currently represents image targets only; directory hosts retain the
 	// existing directory limitation instead of manufacturing image metadata.
 	domain.UpdateScanPhase(ctx, "result_upload")
 	if err := s.platform.SubmitCVE(ctx, cve, cvep); err != nil {
-		return s.hostScanFailure(ctx, scanfailure.ScanFailureBackendPost, scanfailure.ReasonResultUploadFailed, err)
+		return errors.Join(resultStorageError(persistenceErr), s.hostScanFailure(ctx, scanfailure.ScanFailureBackendPost, scanfailure.ReasonResultUploadFailed, err))
 	}
-	return nil
+	return resultStorageError(persistenceErr)
 }
 
 func (s *ScanService) hostScanFailure(ctx context.Context, failureCase scanfailure.ScanFailureCase, reason string, err error) error {
