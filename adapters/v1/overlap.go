@@ -83,8 +83,12 @@ func versionHasPrefix(v, prefix string) bool {
 // each has a location, and none of its locations is in an OS package's file list.
 // That only holds when the file lists are the whole ownership inventory, so it
 // returns none when one of them is missing (see osPackageFiles) or no OS package
-// lists any file.
-func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.Package {
+// lists any file. The SBOMs kubevuln and node-agent generate went through
+// v1beta1.StripSBOM, which removes the lists and the installed sizes but keeps the
+// package-to-file relationships syft made from the lists. Without the size a missing list
+// goes unnoticed, so the relationships only count for APKs and RPMs: their database entry
+// holds the list, while a deb's is a separate file that may not be in the image.
+func unownedBinaries(catalog *syftPkg.Collection, relationships []artifact.Relationship, packages []pkg.Package) []pkg.Package {
 	if catalog == nil {
 		return nil
 	}
@@ -104,6 +108,13 @@ func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.
 		}
 		for _, f := range files {
 			owned[f] = true
+		}
+	}
+	for _, r := range relationships {
+		owner, fromPackage := r.From.(syftPkg.Package)
+		f, toFile := r.To.(file.Coordinates)
+		if fromPackage && toFile && r.Type == artifact.ContainsRelationship && (owner.Type == syftPkg.ApkPkg || owner.Type == syftPkg.RpmPkg) {
+			owned[f.RealPath] = true
 		}
 	}
 	if !inventoryComplete || len(owned) == 0 {

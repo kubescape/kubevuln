@@ -3,7 +3,12 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/anchore/grype/grype/version"
 	"github.com/anchore/grype/grype/vulnerability"
@@ -15,6 +20,8 @@ import (
 	syftPkg "github.com/anchore/syft/syft/pkg"
 	"github.com/anchore/syft/syft/sbom"
 	"github.com/anchore/syft/syft/source"
+	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/kubescape/kubevuln/config"
 	"github.com/kubescape/kubevuln/core/domain"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
@@ -73,7 +80,7 @@ func nodeCVEProvider() vulnerability.Provider {
 
 func scanIDs(t *testing.T, mode config.CVEMatchingMode, s domain.SBOM) []string {
 	t.Helper()
-	g := NewGrypeAdapter("", mode, []string{"redhat"})
+	g := NewGrypeAdapter("", mode, []string{"redhat", "wolfi", "echo"})
 	g.store, g.dbStatus = nodeCVEProvider(), &vulnerability.ProviderStatus{}
 	report, err := g.ScanSBOM(context.Background(), s)
 	require.NoError(t, err)
@@ -131,4 +138,53 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesByCPE(t *testing.T) {
 		s := rhelSBOM(t, bash, rpmWithoutFileList("basesystem", "11-13.el9", 0), nodeBinaryAt("18.0.0", "/usr/local/bin/node"))
 		assert.Equal(t, found, scanIDs(t, config.CVEMatchingAdaptive, s))
 	})
+}
+
+// The SBOMs above keep the OS packages' file lists. The ones CreateSBOM returns do not:
+// StripSBOM removes them.
+func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T) {
+	node := []byte("\x7fELF\x00node.js/v18.0.0\x00")
+	found := []string{"CVE-2024-27983 node 18.0.0"}
+	server := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer server.Close()
+
+	for name, tc := range map[string]struct {
+		files map[string][]byte
+		want  []string
+	}{
+		"a binary no APK owns is matched by CPE": {
+			files: map[string][]byte{
+				"etc/os-release":       []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
+				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:900000\no:busybox\nF:bin\nR:busybox\n\n"),
+				"bin/busybox":          []byte("busybox"),
+				"usr/local/bin/node":   node,
+			},
+			want: found,
+		},
+		// The nodejs deb installed /usr/bin/node, but its md5sums file is not in the image.
+		"a binary owned by a deb without a file list is not": {
+			files: map[string][]byte{
+				"etc/os-release": []byte("ID=echo\nNAME=Echo\nVERSION_ID=1\n"),
+				"var/lib/dpkg/status": []byte("Package: libc6\nStatus: install ok installed\nArchitecture: amd64\nInstalled-Size: 13000\nVersion: 2.41-12+e1\n\n" +
+					"Package: nodejs\nStatus: install ok installed\nArchitecture: amd64\nInstalled-Size: 90000\nVersion: 18.0.0-1+e5\n\n"),
+				"var/lib/dpkg/info/libc6.md5sums": []byte("d41d8cd98f00b204e9800998ecf8427e  usr/lib/libc.so.6\n"),
+				"usr/lib/libc.so.6":               []byte("libc"),
+				"usr/bin/node":                    node,
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			img, err := crane.Image(tc.files)
+			require.NoError(t, err)
+			ref := strings.TrimPrefix(server.URL, "http://") + "/app:v1"
+			require.NoError(t, crane.Push(img, ref))
+
+			s, err := NewSyftAdapter(time.Minute, 512<<20, 20<<20, false, nil).CreateSBOM(context.Background(), "app", "", ref, domain.RegistryOptions{InsecureUseHTTP: true})
+			require.NoError(t, err)
+			require.NotNil(t, s.Content)
+
+			require.Equal(t, found, scanIDs(t, config.CVEMatchingOn, s), "precondition: the binary reaches the matchers")
+			assert.Equal(t, tc.want, scanIDs(t, config.CVEMatchingAdaptive, s))
+		})
+	}
 }
