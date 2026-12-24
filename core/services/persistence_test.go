@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/armosec/armoapi-go/scanfailure"
 	mapset "github.com/deckarep/golang-set/v2"
 	instanceidv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1"
 	"github.com/kubescape/kubevuln/core/domain"
@@ -19,12 +20,12 @@ import (
 type failingResultRepository struct {
 	ports.CVERepository
 	manifestErr, summaryErr error
-	onlyRelevant            bool
+	onlyRelevant, onlyFull  bool
 	summaryCalls            int
 }
 
 func (r *failingResultRepository) StoreCVE(ctx context.Context, cve domain.CVEManifest, relevant bool) error {
-	if r.manifestErr != nil && (!r.onlyRelevant || relevant) {
+	if r.manifestErr != nil && (!r.onlyRelevant || relevant) && (!r.onlyFull || !relevant) {
 		return r.manifestErr
 	}
 	return r.CVERepository.StoreCVE(ctx, cve, relevant)
@@ -41,6 +42,12 @@ func (r *failingResultRepository) StoreCVESummary(ctx context.Context, cve, cvep
 type persistencePlatform struct {
 	recordingPlatform
 	statuses []int
+	failures int
+}
+
+func (p *persistencePlatform) ReportScanFailure(context.Context, scanfailure.ScanFailureCase, string, error) error {
+	p.failures++
+	return nil
 }
 
 func (p *persistencePlatform) SendStatus(_ context.Context, step int) error {
@@ -141,4 +148,67 @@ func TestScanService_ScanCP_PersistenceFailureContinuesOtherContainers(t *testin
 			}
 		})
 	}
+}
+
+func TestScanService_ScanCP_HostPersistenceFailureStillUploads(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	uploadErr := errors.New("upload unavailable")
+	for _, tc := range []struct {
+		name         string
+		repo         failingResultRepository
+		summaryCalls int
+	}{
+		{"manifest", failingResultRepository{manifestErr: storageErr, onlyFull: true}, 0},
+		{"relevant manifest", failingResultRepository{manifestErr: storageErr, onlyRelevant: true}, 0},
+		{"summary", failingResultRepository{summaryErr: storageErr}, 1},
+	} {
+		for _, uploadFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/uploadFails=%t", tc.name, uploadFails), func(t *testing.T) {
+				repo := tc.repo
+				repo.CVERepository = repositories.NewMemoryStorage(false, false)
+				platform := &persistencePlatform{}
+				wantFailures := 0
+				if uploadFails {
+					platform.submitErr = uploadErr
+					wantFailures = 1
+				}
+				s, _, _, _, ctx := newScanCVETestService(t, platform, &repo, &hostTestScanner{})
+				sbom, scan := hostFixture(t)
+				s.sbomRepository = &hostTestInventory{sbom: sbom}
+				s.relevancyProvider = persistenceRelevancy{scan}
+
+				err := s.ScanCP(ctx)
+				require.ErrorIs(t, err, storageErr)
+				if uploadFails {
+					require.ErrorIs(t, err, uploadErr, "neither failure may hide the other")
+				}
+				var scanErr *domain.ScanError
+				require.ErrorAs(t, err, &scanErr)
+				assert.Equal(t, ReasonResultStorageFailed, scanErr.Reason)
+				assert.Len(t, platform.submitted, 1, "cloud upload must still be attempted")
+				assert.Equal(t, wantFailures, platform.failures, "only a failed upload is reported to the backend")
+				assert.Equal(t, tc.summaryCalls, repo.summaryCalls, "do not publish a summary after its manifest failed")
+			})
+		}
+	}
+}
+
+type failingSBOMStore struct{ hostTestInventory }
+
+func (*failingSBOMStore) StoreSBOM(context.Context, domain.SBOM, bool) error {
+	return errors.New("storage unavailable")
+}
+
+func TestScanService_ScanCP_HostFilteredSBOMFailureStillUploads(t *testing.T) {
+	platform := &persistencePlatform{}
+	base := repositories.NewMemoryStorage(false, false)
+	s, _, _, _, ctx := newScanCVETestService(t, platform, base, &hostTestScanner{})
+	sbom, scan := hostFixture(t)
+	s.sbomRepository = &failingSBOMStore{hostTestInventory{sbom: sbom}}
+	s.storeFilteredSbom = true
+	s.relevancyProvider = persistenceRelevancy{scan}
+
+	require.NoError(t, s.ScanCP(ctx), "storing the filtered SBOM is not critical")
+	assert.Len(t, platform.submitted, 1)
+	assert.NotEmpty(t, base.CVESummaries())
 }
