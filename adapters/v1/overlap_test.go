@@ -11,7 +11,6 @@ import (
 	"github.com/anchore/grype/grype/version"
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/anchore/grype/grype/vulnerability/mock"
-	"github.com/anchore/syft/syft/artifact"
 	"github.com/anchore/syft/syft/cpe"
 	"github.com/anchore/syft/syft/file"
 	syftPkg "github.com/anchore/syft/syft/pkg"
@@ -118,14 +117,6 @@ func TestUnownedBinaries(t *testing.T) {
 	empty.SetID()
 	assert.Len(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), empty)...), nil, packages), 1, "an RPM that installed nothing needs no list")
 	assert.Empty(t, unownedBinaries(nil, nil, packages))
-
-	// What StripSBOM leaves of the nginx RPM: no file list, but the relationship syft made from it.
-	stripped := syftPkg.Package{Name: "nginx", Version: "1.26.3-16.el10_3.3", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{}}
-	stripped.SetID()
-	contains := []artifact.Relationship{{From: stripped, To: file.NewCoordinates(nginxPath, ""), Type: artifact.ContainsRelationship}}
-	got = unownedBinaries(syftPkg.NewCollection(stripped, owned, unowned), contains, packages)
-	require.Len(t, got, 1)
-	assert.Equal(t, "/opt/nginx/sbin/nginx", got[0].Locations.ToSlice()[0].RealPath)
 }
 
 // Collection.Enumerate sends on an unbuffered channel while it holds the collection's read
