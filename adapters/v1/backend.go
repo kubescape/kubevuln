@@ -405,7 +405,9 @@ func (a *BackendAdapter) fetchCVEExceptions(ctx context.Context, workload domain
 		designator.Attributes["scope.name"] = node
 	}
 
-	vulnExceptionList, err := a.getBackendClient().GetCVEExceptions(ctx, a.apiServerRestURL, a.clusterConfig.AccountID, &designator, a.getRequestHeaders())
+	backendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	vulnExceptionList, err := a.getBackendClient().GetCVEExceptions(backendCtx, a.apiServerRestURL, a.clusterConfig.AccountID, &designator, a.getRequestHeaders())
 	if err != nil {
 		return cveExceptionsFetchResult{}, err
 	}
