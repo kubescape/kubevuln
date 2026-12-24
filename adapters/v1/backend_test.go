@@ -1822,7 +1822,7 @@ func TestBackendAdapter_PostResults_RateLimitLogging(t *testing.T) {
 			output, readErr := io.ReadAll(r)
 			require.NoError(t, readErr)
 			require.ErrorContains(t, err, fmt.Sprintf("received status code: %d", tc.status))
-			assert.Contains(t, err.Error(), strings.Split(tc.body, "\n")[0])
+			assert.Contains(t, err.Error(), strings.ReplaceAll(tc.body, "\n", `\n`))
 			assert.NotContains(t, err.Error(), "\n")
 			const guidance = "failed sending vulnerabilities report due to rate limiting"
 			if tc.status == http.StatusTooManyRequests {
