@@ -156,6 +156,19 @@ func (a *BackendAdapter) getHTTPClient() httputils.IHttpClient {
 	return http.DefaultClient
 }
 
+type reportHTTPError struct {
+	statusCode int
+	body       string
+}
+
+func (e *reportHTTPError) Error() string {
+	if e.body == "" {
+		return fmt.Sprintf("received status code: %d", e.statusCode)
+	}
+	// Escape control characters before this excerpt reaches logs or scan failures.
+	return fmt.Sprintf("received status code: %d, body: %q", e.statusCode, e.body)
+}
+
 // httpPostWithContext is the default HttpPost implementation. Unlike httputils.HttpPostWithRetry (which
 // binds context.Background() to the request and retries on a plain, non-cancellable
 // backoff.Retry loop), it threads the caller's ctx through the request AND the retry loop, so
@@ -180,13 +193,7 @@ func httpPostWithContext(ctx context.Context, httpClient httputils.IHttpClient, 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			defer resp.Body.Close()
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			bodyStr := strings.TrimSpace(string(bodyBytes))
-			var retryErr error
-			if bodyStr != "" {
-				retryErr = fmt.Errorf("received status code: %d, body: %s", resp.StatusCode, bodyStr)
-			} else {
-				retryErr = fmt.Errorf("received status code: %d", resp.StatusCode)
-			}
+			retryErr := &reportHTTPError{statusCode: resp.StatusCode, body: strings.TrimSpace(string(bodyBytes))}
 			if !shouldRetryReport(resp) {
 				return nil, backoff.Permanent(retryErr)
 			}
