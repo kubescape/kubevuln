@@ -1268,7 +1268,11 @@ func enrichSummaryManifestObjectLabels(ctx context.Context, labels map[string]st
 		}
 
 		enrichedLabels[helpersv1.RelatedKindMetadataKey] = strings.ToLower(workloadKind)
-		enrichedLabels[helpersv1.RelatedNameMetadataKey] = wlid.GetNameFromWlid(workload.Wlid)
+		// Names can be longer than a label value may be, and storage rejects the whole object
+		// over one invalid label. The wlid annotation still carries the full name.
+		if name := wlid.GetNameFromWlid(workload.Wlid); len(validation.IsValidLabelValue(name)) == 0 {
+			enrichedLabels[helpersv1.RelatedNameMetadataKey] = name
+		}
 		enrichedLabels[helpersv1.RelatedNamespaceMetadataKey] = wlid.GetNamespaceFromWlid(workload.Wlid)
 	}
 	if workload.ContainerName != "" {

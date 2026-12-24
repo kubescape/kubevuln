@@ -25,8 +25,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/dynamic"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -1755,6 +1757,29 @@ func TestAPIServerStore_StoreCVESummary_EmptyWlid(t *testing.T) {
 	assert.Equal(t, helpersv1.ContextMetadataKeyNonFiltered, got.Labels[helpersv1.ContextMetadataKey])
 	assert.Equal(t, "coredns", got.Labels[helpersv1.ContainerNameMetadataKey])
 	assert.NotContains(t, got.Labels, helpersv1.ApiGroupMetadataKey)
+}
+
+// A workload name can be 253 characters long, a label value only 63, and storage rejects the
+// whole summary over an invalid label. The fake clientset does not validate, so the labels go
+// through the check the API server runs.
+func TestAPIServerStore_StoreCVESummary_LongWorkloadName(t *testing.T) {
+	a := NewFakeAPIServerStorage("kubescape")
+	workload := domain.ScanCommand{
+		Wlid:          "wlid://cluster-c/namespace-kube-system/pod-kube-controller-manager-ip-192-168-100-100.us-west-2.compute.internal",
+		ContainerName: "kube-controller-manager",
+	}
+	ctx := context.WithValue(context.Background(), domain.WorkloadKey{}, workload)
+	ctx = context.WithValue(ctx, domain.TimestampKey{}, int64(1734957372))
+
+	require.NoError(t, a.StoreCVESummary(ctx, domain.CVEManifest{Name: name}, domain.CVEManifest{}, false))
+
+	got, err := a.GetCVESummary(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Empty(t, metav1validation.ValidateLabels(got.Labels, field.NewPath("metadata", "labels")))
+	assert.NotContains(t, got.Labels, helpersv1.RelatedNameMetadataKey, "a shortened name would be another workload's")
+	assert.Equal(t, "pod", got.Labels[helpersv1.RelatedKindMetadataKey])
+	assert.Equal(t, workload.Wlid, got.Annotations[helpersv1.WlidMetadataKey])
 }
 
 func TestAPIServerStore_GetCVESummary_EmptyWlid_RetrievalRoundTrip(t *testing.T) {
