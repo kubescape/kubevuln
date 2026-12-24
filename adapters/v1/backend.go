@@ -291,7 +291,7 @@ func (a *BackendAdapter) GetCVEExceptions(ctx context.Context) (domain.CVEExcept
 		return nil, domain.ExceptionStats{}, domain.ErrCastingWorkload
 	}
 
-	namespace := exceptionNamespace(workload)
+	namespace := ExceptionNamespace(workload)
 	// Registry scans carry no Wlid (registryScanCommandToScanCommand never sets
 	// it), which would otherwise collapse every scanned image onto the same
 	// cache key ("<accountID>/////"). Skip caching -- and the deduplication below,

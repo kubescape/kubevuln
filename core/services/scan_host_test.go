@@ -20,6 +20,8 @@ import (
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 const hostFixtureName = "host-node-a-981e6a0debbb274ebadfb55c1047b758"
@@ -331,6 +333,33 @@ func TestScanHostCPPendingAndRejectedReadiness(t *testing.T) {
 			}
 		})
 	}
+}
+
+// With keepLocal the platform is MockPlatform, which must find the policies that live
+// alongside the host ContainerProfile, as BackendAdapter does.
+func TestScanHostCPKeepLocalAppliesProfileNamespaceException(t *testing.T) {
+	b, scan := hostFixture(t)
+	ctx := domain.WithHostInventoryReady(context.Background(), func() error { return nil })
+	repo := repositories.NewFakeAPIServerStorage("storage")
+	_, err := repo.DynamicClient.Resource(schema.GroupVersionResource{Group: "kubescape.io", Version: "v1beta1", Resource: "securityexceptions"}).
+		Namespace("storage").Create(ctx, &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "kubescape.io/v1beta1", "kind": "SecurityException",
+		"metadata": map[string]interface{}{"name": "accepted", "namespace": "storage"},
+		"spec": map[string]interface{}{"vulnerabilities": []interface{}{map[string]interface{}{
+			"vulnerability": map[string]interface{}{"id": "CVE-selected"}, "status": "not_affected",
+		}}},
+	}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	service := NewScanService(adapters.NewMockSBOMAdapter(true, false, false), &hostTestInventory{sbom: b}, &hostTestScanner{}, repo, adapters.NewMockPlatform(true, repo), stubRelevancyProvider{scans: []ports.ContainerRelevancyScan{scan}}, true, false, false, false, false)
+	ctx, err = service.ValidateScanCP(ctx, domain.ScanCommand{Args: map[string]interface{}{domain.ArgsName: "cp", domain.ArgsNamespace: "storage"}})
+	require.NoError(t, err)
+	require.NoError(t, service.ScanCP(ctx))
+
+	got, err := repo.StorageClient.VulnerabilityManifests("storage").Get(ctx, b.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotContains(t, matchIDs(got.Spec.Payload.Matches), "CVE-selected")
+	require.Len(t, got.Spec.Payload.IgnoredMatches, 1)
 }
 
 func TestScanHostCPInventoryFailureReporting(t *testing.T) {
