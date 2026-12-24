@@ -1795,6 +1795,8 @@ func TestAPIServerStore_CVESummary_LongWorkloadNameKeepsOwnIdentity(t *testing.T
 		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x + "-a", ContainerName: "b"},
 		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x + "-a-b", ContainerName: "c"},
 		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x + "-a", ContainerName: "b-c"},
+		// a container called like the hash of the second one
+		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x, ContainerName: "a-b-61d533ad9f23e34d"},
 	}
 	critical := v1beta1.Match{Vulnerability: v1beta1.Vulnerability{VulnerabilityMetadata: v1beta1.VulnerabilityMetadata{Severity: domain.CriticalSeverity}}}
 	names := map[string]bool{}
@@ -2095,20 +2097,20 @@ func TestAPIServerStore_getCVESummaryK8sResourceName(t *testing.T) {
 				Wlid:          "wlid://cluster-aaa/namespace-default/pod-" + strings.Repeat("a", 62) + "-a",
 				ContainerName: "b",
 			},
-			expRes: "pod-" + strings.Repeat("a", 62) + "-a-b-43409f87d31e0574",
+			expRes: "pod." + strings.Repeat("a", 62) + "-a-b-61d533ad9f23e34d",
 		},
 		{
 			workload: domain.ScanCommand{
 				Wlid: "wlid://cluster-aaa/namespace-host/host-ip-192-168-100-100." + strings.Repeat("a", 60) + ".internal",
 			},
-			expRes: sanitizeResourceName("host/ip-192-168-100-100." + strings.Repeat("a", 60) + ".internal/"),
+			expRes: sanitizeResourceName("host.ip-192-168-100-100." + strings.Repeat("a", 60) + ".internal/"),
 		},
 		{
 			workload: domain.ScanCommand{
 				Wlid:          "wlid://cluster-aaa/namespace-default/pod-" + strings.Repeat("a", 253),
 				ContainerName: "app",
 			},
-			expRes: sanitizeResourceName("pod/" + strings.Repeat("a", 253) + "/app"),
+			expRes: sanitizeResourceName("pod." + strings.Repeat("a", 253) + "/app"),
 		},
 		{
 			// no kind, so no name label that could have kept it from being stored

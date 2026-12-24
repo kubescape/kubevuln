@@ -1369,10 +1369,11 @@ func GetCVESummaryK8sResourceNameWithCVEName(ctx context.Context, cveName string
 	rawName := fmt.Sprintf(vulnSummaryContNameFormat, kind, name, contName)
 	// Pod "a-b" with container "c" and pod "a" with container "b-c" get the same name here. It has
 	// to stay for the summaries already stored under it. A workload whose name does not fit a label
-	// never had one stored, so its parts are joined by a character no Kubernetes name contains,
-	// which also makes sanitizeResourceName append a hash of them.
+	// never had one stored, so it gets a name of its own: the "/", which no Kubernetes name contains,
+	// makes sanitizeResourceName append a hash, and the "." after the kind, where the names above
+	// have a "-", keeps it apart from a container that is called like that hash.
 	if kind != "" && len(validation.IsValidLabelValue(name)) > 0 {
-		rawName = kind + "/" + name + "/" + contName
+		rawName = kind + "." + name + "/" + contName
 	}
 	res := sanitizeResourceName(rawName)
 	if res == "" {
