@@ -302,6 +302,30 @@ func TestBackendAdapter_GetCVEExceptions_CallerCancellationDoesNotAbortSharedFet
 	}
 }
 
+// TestBackendAdapter_GetCVEExceptions_BoundsBackendCall covers a backend that accepts the
+// request and never answers: neither the scan context nor the HTTP client kubescape/backend uses
+// for this call has a deadline, so without one here the scan worker is held forever.
+func TestBackendAdapter_GetCVEExceptions_BoundsBackendCall(t *testing.T) {
+	for name, wlid := range map[string]string{
+		"workload scan": "wlid://cluster-c/namespace-ns/deployment-d",
+		"registry scan": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var hasDeadline bool
+			a := NewBackendAdapter("account", "apiServer", "eventReceiver", "", &repositories.NoOpSecurityExceptionRepository{}).
+				WithBackendClient(&MockBackendClient{
+					GetCVEExceptionsFunc: func(ctx context.Context, _ string, _ string, _ *identifiers.PortalDesignator, _ map[string]string) ([]armotypes.VulnerabilityExceptionPolicy, error) {
+						_, hasDeadline = ctx.Deadline()
+						return nil, nil
+					},
+				})
+			_, _, err := a.GetCVEExceptions(scanContext(wlid, "container", "docker.io/library/nginx:1.25"))
+			require.NoError(t, err)
+			assert.True(t, hasDeadline)
+		})
+	}
+}
+
 // TestBackendAdapter_GetCVEExceptions_CacheDoesNotOutliveCRDExpiry is a regression test:
 // ConvertToVulnerabilityExceptionPolicies only checks an exception's expiresAt on a cache
 // miss, so a cache entry that outlives the CRD exception it was built from would keep
