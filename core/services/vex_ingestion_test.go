@@ -252,9 +252,10 @@ func TestScanSBOMWithoutExternalVEXSourcesRecordsNoOutcome(t *testing.T) {
 	service := NewScanService(nil, nil, adapters.NewMockCVEAdapter(), nil, adapters.NewMockPlatform(true, nil), nil, false, false, true, false, false)
 	_, err = service.scanSBOM(context.Background(), domain.SBOM{Name: "image"})
 	require.NoError(t, err)
-	_, err = service.scanSBOMWithVEX(context.Background(), domain.SBOM{Name: "image"}, nil)
+	_, outcome, err := service.scanSBOMWithVEX(context.Background(), domain.SBOM{Name: "image"}, nil)
 	require.NoError(t, err)
 
+	require.Empty(t, outcome)
 	require.NotContains(t, scrapeMetrics(t, m), "kubevuln_external_vex_")
 }
 
