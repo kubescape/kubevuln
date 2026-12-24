@@ -302,6 +302,30 @@ func TestBackendAdapter_GetCVEExceptions_CallerCancellationDoesNotAbortSharedFet
 	}
 }
 
+// TestBackendAdapter_GetCVEExceptions_BoundsBackendCall covers a backend that accepts the
+// request and never answers: neither the scan context nor the HTTP client kubescape/backend uses
+// for this call has a deadline, so without one here the scan worker is held forever.
+func TestBackendAdapter_GetCVEExceptions_BoundsBackendCall(t *testing.T) {
+	for name, wlid := range map[string]string{
+		"workload scan": "wlid://cluster-c/namespace-ns/deployment-d",
+		"registry scan": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var hasDeadline bool
+			a := NewBackendAdapter("account", "apiServer", "eventReceiver", "", &repositories.NoOpSecurityExceptionRepository{}).
+				WithBackendClient(&MockBackendClient{
+					GetCVEExceptionsFunc: func(ctx context.Context, _ string, _ string, _ *identifiers.PortalDesignator, _ map[string]string) ([]armotypes.VulnerabilityExceptionPolicy, error) {
+						_, hasDeadline = ctx.Deadline()
+						return nil, nil
+					},
+				})
+			_, _, err := a.GetCVEExceptions(scanContext(wlid, "container", "docker.io/library/nginx:1.25"))
+			require.NoError(t, err)
+			assert.True(t, hasDeadline)
+		})
+	}
+}
+
 // TestBackendAdapter_GetCVEExceptions_CacheDoesNotOutliveCRDExpiry is a regression test:
 // ConvertToVulnerabilityExceptionPolicies only checks an exception's expiresAt on a cache
 // miss, so a cache entry that outlives the CRD exception it was built from would keep
@@ -1756,14 +1780,15 @@ func TestHttpPostWithContext_Accepts2xxResponses(t *testing.T) {
 }
 
 // TestBackendAdapter_PostResults_429RateLimitLogging verifies that postResults detects 429 rate-limiting errors and logs vendor guidance.
+// The Retry-After exceeds postResults' retry budget, so the first response is final.
 func TestBackendAdapter_PostResults_429RateLimitLogging(t *testing.T) {
-	backend := &BackendAdapter{
-		backendClient: &MockBackendClient{
-			HttpPostFunc: func(context.Context, httputils.IHttpClient, string, map[string]string, []byte, time.Duration) (*http.Response, error) {
-				return nil, fmt.Errorf("received status code: 429, body: quota exceeded")
-			},
-		},
-	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("quota exceeded"))
+	}))
+	defer ts.Close()
+	backend := &BackendAdapter{}
 
 	report := v1.ScanResultReport{
 		Designators: identifiers.PortalDesignator{
@@ -1779,7 +1804,7 @@ func TestBackendAdapter_PostResults_429RateLimitLogging(t *testing.T) {
 	os.Stderr = w
 	logger.InitLogger("pretty")
 
-	err := backend.postResults(context.Background(), report, "http://localhost", "nginx:latest", "wlid://cluster-a/namespace-b/deployment-c")
+	err := backend.postResults(context.Background(), report, ts.URL, "nginx:latest", "wlid://cluster-a/namespace-b/deployment-c")
 
 	_ = w.Close()
 	os.Stderr = oldStderr

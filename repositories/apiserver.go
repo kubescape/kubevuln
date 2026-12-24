@@ -1493,48 +1493,19 @@ func (a *APIServerStore) StoreCVESummaryStub(ctx context.Context, status string)
 			Labels:      labels,
 		},
 	}
-	_, err = a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace).Create(ctx, &manifest, metav1.CreateOptions{})
-	switch {
-	case errors.IsAlreadyExists(err):
-		retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			// retrieve the latest version before attempting update
-			result, getErr := a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace).Get(ctx, manifest.Name, metav1.GetOptions{})
-			if getErr != nil {
-				return getErr
-			}
+	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace),
+		"CVE summary stub", manifest.Name, &manifest, metav1.GetOptions{},
+		func(existing *v1beta1.VulnerabilityManifestSummary) bool {
 			// don't overwrite a real summary with a stub status
-			if summaryHasVulnerabilityData(result) {
-				return nil
+			if summaryHasVulnerabilityData(existing) {
+				return false
 			}
 			// refresh annotations/labels only, keep any existing Spec
-			result.Annotations = mergeMaps(result.Annotations, manifest.Annotations)
-			result.Labels = mergeMaps(result.Labels, manifest.Labels)
-			_, updateErr := a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace).Update(ctx, result, metav1.UpdateOptions{})
-			return updateErr
-		})
-		if retryErr != nil {
-			logger.L().Debug("failed to update CVE summary stub in storage", helpers.Error(retryErr),
-				helpers.String("name", manifest.Name),
-				helpers.String("status", status))
-			return fmt.Errorf("failed to update CVE summary stub in storage: %w", retryErr)
-		}
-		logger.L().Debug("updated CVE summary stub in storage",
-			helpers.String("name", manifest.Name),
-			helpers.String("status", status))
-	case err != nil:
-		logger.L().Debug("failed to store CVE summary stub in storage", helpers.Error(err),
-			helpers.String("name", manifest.Name),
-			helpers.String("status", status))
-		return fmt.Errorf("failed to store CVE summary stub in storage: %w", err)
-	default:
-		logger.L().Debug("stored CVE summary stub in storage",
-			helpers.String("name", manifest.Name),
-			helpers.String("status", status))
-	}
-	return nil
+			existing.Annotations = mergeMaps(existing.Annotations, manifest.Annotations)
+			existing.Labels = mergeMaps(existing.Labels, manifest.Labels)
+			return true
+		},
+		helpers.String("status", status))
 }
 
 func (a *APIServerStore) StoreVEX(ctx context.Context, cve domain.CVEManifest, cvep domain.CVEManifest, _ bool) error {

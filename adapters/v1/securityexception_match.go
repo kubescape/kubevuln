@@ -458,7 +458,8 @@ func rawNameFromWlid(wlid string) string {
 	return ""
 }
 
-func exceptionNamespace(workload domain.ScanCommand) string {
+// ExceptionNamespace returns the namespace whose SecurityExceptions apply to workload.
+func ExceptionNamespace(workload domain.ScanCommand) string {
 	namespace := wlidpkg.GetNamespaceFromWlid(workload.Wlid)
 	if namespace == "host" && strings.EqualFold(wlidpkg.GetKindFromWlid(workload.Wlid), "host") && wlidpkg.IsWlidValid(workload.Wlid) == nil {
 		// Host WLIDs have a synthetic namespace; namespaced policies live
@@ -475,7 +476,7 @@ func exceptionNamespace(workload domain.ScanCommand) string {
 // when at least one exception actually uses objectSelector/namespaceSelector,
 // to avoid extra API calls on the common path.
 func BuildExceptionTarget(ctx context.Context, workload domain.ScanCommand, exceptions []sev1beta1.SecurityException, clusterExceptions []sev1beta1.ClusterSecurityException, repo ports.SecurityExceptionRepository) ExceptionTarget {
-	namespace := exceptionNamespace(workload)
+	namespace := ExceptionNamespace(workload)
 	kind := wlidpkg.GetKindFromWlid(workload.Wlid)
 	name := rawNameFromWlid(workload.Wlid)
 

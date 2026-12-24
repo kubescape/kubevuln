@@ -203,7 +203,7 @@ func httpPostWithContext(ctx context.Context, httpClient httputils.IHttpClient, 
 				if wait <= 0 {
 					wait = time.Second
 				}
-				return nil, backoff.RetryAfter(int(wait.Seconds()))
+				return nil, fmt.Errorf("%w (%w)", retryErr, backoff.RetryAfter(int(wait.Seconds())))
 			}
 			return nil, retryErr
 		}
@@ -291,7 +291,7 @@ func (a *BackendAdapter) GetCVEExceptions(ctx context.Context) (domain.CVEExcept
 		return nil, domain.ExceptionStats{}, domain.ErrCastingWorkload
 	}
 
-	namespace := exceptionNamespace(workload)
+	namespace := ExceptionNamespace(workload)
 	// Registry scans carry no Wlid (registryScanCommandToScanCommand never sets
 	// it), which would otherwise collapse every scanned image onto the same
 	// cache key ("<accountID>/////"). Skip caching -- and the deduplication below,
@@ -405,7 +405,9 @@ func (a *BackendAdapter) fetchCVEExceptions(ctx context.Context, workload domain
 		designator.Attributes["scope.name"] = node
 	}
 
-	vulnExceptionList, err := a.getBackendClient().GetCVEExceptions(ctx, a.apiServerRestURL, a.clusterConfig.AccountID, &designator, a.getRequestHeaders())
+	backendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	vulnExceptionList, err := a.getBackendClient().GetCVEExceptions(backendCtx, a.apiServerRestURL, a.clusterConfig.AccountID, &designator, a.getRequestHeaders())
 	if err != nil {
 		return cveExceptionsFetchResult{}, err
 	}

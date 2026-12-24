@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/armosec/armoapi-go/scanfailure"
-	wlidpkg "github.com/armosec/utils-k8s-go/wlid"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	v1 "github.com/kubescape/kubevuln/adapters/v1"
@@ -44,10 +43,9 @@ func (m MockPlatform) GetCVEExceptions(ctx context.Context) (domain.CVEException
 		return domain.CVEExceptions{}, domain.ExceptionStats{}, nil
 	}
 
-	namespace := wlidpkg.GetNamespaceFromWlid(workload.Wlid)
 	degraded := false
 	stats := domain.ExceptionStats{}
-	seList, cseList, err := m.securityExceptionRepo.GetSecurityExceptions(ctx, namespace)
+	seList, cseList, err := m.securityExceptionRepo.GetSecurityExceptions(ctx, v1.ExceptionNamespace(workload))
 	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to get CRD security exceptions", helpers.Error(err))
 		degraded = true
