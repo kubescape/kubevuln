@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -1789,7 +1790,7 @@ func TestBackendAdapter_PostResults_RateLimitLogging(t *testing.T) {
 		status int
 		body   string
 	}{
-		{http.StatusTooManyRequests, "quota exceeded"},
+		{http.StatusTooManyRequests, "quota\texceeded"},
 		{http.StatusServiceUnavailable, "upstream 429\nToo Many Requests"},
 		{http.StatusBadRequest, "invalid item 429"},
 		{http.StatusForbidden, "Too Many Requests"},
@@ -1821,9 +1822,9 @@ func TestBackendAdapter_PostResults_RateLimitLogging(t *testing.T) {
 			require.NoError(t, w.Close())
 			output, readErr := io.ReadAll(r)
 			require.NoError(t, readErr)
-			require.ErrorContains(t, err, fmt.Sprintf("received status code: %d", tc.status))
-			assert.Contains(t, err.Error(), strings.ReplaceAll(tc.body, "\n", `\n`))
-			assert.NotContains(t, err.Error(), "\n")
+			var statusErr *reportHTTPError
+			require.ErrorAs(t, err, &statusErr)
+			assert.EqualError(t, statusErr, fmt.Sprintf("received status code: %d, body: %q", tc.status, tc.body))
 			const guidance = "failed sending vulnerabilities report due to rate limiting"
 			if tc.status == http.StatusTooManyRequests {
 				assert.Contains(t, string(output), guidance)
@@ -1831,6 +1832,55 @@ func TestBackendAdapter_PostResults_RateLimitLogging(t *testing.T) {
 				assert.NotContains(t, string(output), guidance)
 				assert.Contains(t, string(output), "failed posting to event")
 			}
+		})
+	}
+}
+
+// The first response is throttled. If a retry starts, it blocks until cancellation.
+type throttledHTTPClient struct {
+	retryAfter string
+	calls      int
+}
+
+func (c *throttledHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	c.calls++
+	if c.calls > 1 {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	return &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Retry-After": {c.retryAfter}},
+		Body:       io.NopCloser(strings.NewReader("quota exceeded")),
+	}, nil
+}
+
+func TestHttpPostWithContext_CancelledRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		retryAfter string
+		wantCalls  int
+	}{
+		{"during backoff", "30", 1},
+		{"during next request", "1", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				client := &throttledHTTPClient{retryAfter: tc.retryAfter}
+				_, err := httpPostWithContext(ctx, client, "https://example.invalid", nil, nil, time.Minute)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, tc.wantCalls, client.calls)
+				var statusErr *reportHTTPError
+				if tc.wantCalls == 1 {
+					require.ErrorAs(t, err, &statusErr)
+					assert.Equal(t, http.StatusTooManyRequests, statusErr.statusCode)
+					assert.Equal(t, "quota exceeded", statusErr.body)
+				} else {
+					assert.False(t, errors.As(err, &statusErr), "the previous 429 is stale")
+				}
+			})
 		})
 	}
 }
