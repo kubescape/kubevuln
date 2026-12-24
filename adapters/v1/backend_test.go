@@ -1780,14 +1780,15 @@ func TestHttpPostWithContext_Accepts2xxResponses(t *testing.T) {
 }
 
 // TestBackendAdapter_PostResults_429RateLimitLogging verifies that postResults detects 429 rate-limiting errors and logs vendor guidance.
+// The Retry-After exceeds postResults' retry budget, so the first response is final.
 func TestBackendAdapter_PostResults_429RateLimitLogging(t *testing.T) {
-	backend := &BackendAdapter{
-		backendClient: &MockBackendClient{
-			HttpPostFunc: func(context.Context, httputils.IHttpClient, string, map[string]string, []byte, time.Duration) (*http.Response, error) {
-				return nil, fmt.Errorf("received status code: 429, body: quota exceeded")
-			},
-		},
-	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("quota exceeded"))
+	}))
+	defer ts.Close()
+	backend := &BackendAdapter{}
 
 	report := v1.ScanResultReport{
 		Designators: identifiers.PortalDesignator{
@@ -1803,7 +1804,7 @@ func TestBackendAdapter_PostResults_429RateLimitLogging(t *testing.T) {
 	os.Stderr = w
 	logger.InitLogger("pretty")
 
-	err := backend.postResults(context.Background(), report, "http://localhost", "nginx:latest", "wlid://cluster-a/namespace-b/deployment-c")
+	err := backend.postResults(context.Background(), report, ts.URL, "nginx:latest", "wlid://cluster-a/namespace-b/deployment-c")
 
 	_ = w.Close()
 	os.Stderr = oldStderr
