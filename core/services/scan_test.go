@@ -3081,6 +3081,65 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 	}
 }
 
+// Workloads can share the name of a summary, and the image too. What was found at runtime for one
+// of them says nothing about the other.
+func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testing.T) {
+	x := strings.Repeat("a", 62)
+	stored := domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: "a-b", Wlid: "wlid://cluster-minikube/namespace-default/pod-x"}
+	for _, tc := range []struct {
+		name         string
+		stored       domain.ScanCommand
+		wlid         string
+		container    string
+		annotations  bool
+		wantRelevant int64
+	}{
+		{name: "same workload", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, wantRelevant: 1},
+		{name: "same workload, other spelling", stored: stored, wlid: "wlid://cluster-Minikube-2/namespace-default/Pod-X", container: "A-B", annotations: true, wantRelevant: 1},
+		{name: "other workload", stored: stored, wlid: "wlid://cluster-minikube/namespace-default/pod-x-a", container: "b", annotations: true},
+		{name: "other workload with a long name", stored: domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: "a-b", Wlid: "wlid://cluster-minikube/namespace-default/pod-" + x},
+			wlid: "wlid://cluster-minikube/namespace-default/pod-" + x + "-a", container: "b", annotations: true},
+		{name: "unknown workload", stored: stored, wlid: stored.Wlid, container: "a-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := repositories.NewFakeAPIServerStorage("kubescape")
+			s, sbomVer, cveVer, dbVer, ctx := newScanCVETestService(t, &recordingPlatform{}, repo, nil)
+			high := matchForTest("CVE-A")
+			high.Vulnerability.Severity = domain.HighSeverity
+			cve := domain.CVEManifest{
+				Name: "imageSlug", SBOMCreatorVersion: sbomVer, CVEScannerVersion: cveVer, CVEDBVersion: dbVer,
+				Annotations: map[string]string{helpersv1.ToolVersionMetadataKey: sbomVer},
+				Content:     &v1beta1.GrypeDocument{Matches: []v1beta1.Match{high}},
+			}
+			relevant := cve
+			relevant.Name = "runtime"
+			storedCtx := addTimestamp(enrichContext(ctx, tc.stored, s.Version()))
+			require.NoError(t, repo.StoreCVE(storedCtx, cve, false))
+			require.NoError(t, repo.StoreCVE(storedCtx, relevant, true))
+			require.NoError(t, repo.StoreCVESummary(storedCtx, cve, relevant, true))
+			if !tc.annotations {
+				summary, err := repo.GetCVESummary(storedCtx)
+				require.NoError(t, err)
+				summary.Annotations = nil
+				_, err = repo.StorageClient.VulnerabilityManifestSummaries(summary.Namespace).Update(ctx, summary, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+
+			scanned := domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: tc.container, Wlid: tc.wlid}
+			ctx = addTimestamp(enrichContext(ctx, scanned, s.Version()))
+			require.NoError(t, s.ScanCVE(ctx))
+
+			got, err := repo.GetCVESummary(ctx)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wlid, got.Annotations[helpersv1.WlidMetadataKey])
+			assert.Equal(t, int64(1), got.Spec.Severities.High.All)
+			assert.Equal(t, tc.wantRelevant, got.Spec.Severities.High.Relevant)
+			assert.Equal(t, tc.wantRelevant == 1, got.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name == relevant.Name)
+		})
+	}
+}
+
 type summaryTestScanner struct {
 	fakeCVEScanner
 	names []string

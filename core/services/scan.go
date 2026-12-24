@@ -15,6 +15,7 @@ import (
 	"github.com/akyoto/cache"
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/armosec/armoapi-go/scanfailure"
+	wlidpkg "github.com/armosec/utils-k8s-go/wlid"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/google/uuid"
 	"github.com/kubescape/go-logger"
@@ -984,7 +985,8 @@ func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CV
 		if err != nil {
 			return fmt.Errorf("getting cached CVE summary: %w", err)
 		}
-		if summary != nil && summary.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name == cve.Name {
+		workload, _ := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
+		if summary != nil && summary.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name == cve.Name && isSummaryOf(summary, workload) {
 			if name := summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name; name != "" {
 				// GetCVE checks scanner/database versions and uses the configured
 				// storage namespace, repairing legacy workload-namespace references.
@@ -999,6 +1001,16 @@ func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CV
 		return fmt.Errorf("storing cached CVE summary for %q: %w", cve.Name, err)
 	}
 	return nil
+}
+
+// isSummaryOf reports whether the summary was stored for this workload and container. The name it
+// was found by does not tell: pod "a-b" with container "c" and pod "a" with container "b-c" share
+// one. StoreCVESummary always writes both annotations, so a summary without them does not count.
+func isSummaryOf(summary *v1beta1.VulnerabilityManifestSummary, workload domain.ScanCommand) bool {
+	stored := summary.Annotations[helpersv1.WlidMetadataKey]
+	return strings.EqualFold(wlidpkg.GetKindFromWlid(stored), wlidpkg.GetKindFromWlid(workload.Wlid)) &&
+		strings.EqualFold(wlidpkg.GetNameFromWlid(stored), wlidpkg.GetNameFromWlid(workload.Wlid)) &&
+		strings.EqualFold(summary.Annotations[helpersv1.ContainerNameMetadataKey], workload.ContainerName)
 }
 
 // applyExceptionsToManifest returns a filtered copy of the CVE manifest with
