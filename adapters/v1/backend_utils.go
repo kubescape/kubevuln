@@ -412,54 +412,19 @@ type cveExceptionIndex struct {
 
 // buildCVEExceptionIndex builds a cveExceptionIndex over srcCVEList in a single pass. Build
 // it once per scan (the exception list does not change across matches within a scan) and
-// reuse it via lookup for every match.
+// reuse it via lookupMatch for every match.
 func buildCVEExceptionIndex(srcCVEList []armotypes.VulnerabilityExceptionPolicy) *cveExceptionIndex {
 	idx := &cveExceptionIndex{
 		srcCVEList: srcCVEList,
 		byName:     make(map[string][]int, len(srcCVEList)),
 	}
 	for i := range srcCVEList {
-		seen := make(map[string]struct{})
 		for j := range srcCVEList[i].VulnerabilityPolicies {
 			name := strings.ToLower(srcCVEList[i].VulnerabilityPolicies[j].Name)
-			if _, ok := seen[name]; ok {
-				continue
-			}
-			seen[name] = struct{}{}
 			idx.byName[name] = append(idx.byName[name], i)
 		}
 	}
 	return idx
-}
-
-// lookup returns every exception declaring a policy named CVEName, in the order they appear
-// in the list it was built from, skipping those marked ExpiredOnFix when filterFixed is set.
-// An exception contributes at most once, however many of its policies carry that name:
-// buildPolicy expands a vulnerability entry into one VulnerabilityPolicy per id and alias, so
-// an exception listing an alias equal to its id would otherwise be returned several times and
-// every consumer would count it that many times.
-func (idx *cveExceptionIndex) lookup(CVEName string, filterFixed bool) []armotypes.VulnerabilityExceptionPolicy {
-	if idx == nil {
-		return nil
-	}
-	indices := idx.byName[strings.ToLower(CVEName)]
-	if len(indices) == 0 {
-		return nil
-	}
-
-	var l []armotypes.VulnerabilityExceptionPolicy
-	for _, i := range indices {
-		exc := idx.srcCVEList[i]
-		if filterFixed && exc.ExpiredOnFix != nil && *exc.ExpiredOnFix {
-			continue
-		}
-		l = append(l, exc)
-	}
-
-	if len(l) > 0 {
-		return l
-	}
-	return nil
 }
 
 // lookupMatch returns every exception declaring a policy matching either m.Vulnerability.ID
