@@ -203,7 +203,7 @@ func httpPostWithContext(ctx context.Context, httpClient httputils.IHttpClient, 
 				if wait <= 0 {
 					wait = time.Second
 				}
-				return nil, backoff.RetryAfter(int(wait.Seconds()))
+				return nil, fmt.Errorf("%w (%w)", retryErr, backoff.RetryAfter(int(wait.Seconds())))
 			}
 			return nil, retryErr
 		}
