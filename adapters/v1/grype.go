@@ -583,13 +583,26 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 	if err != nil {
 		return domain.CVEManifest{}, err
 	}
-	if g.matchingMode == config.CVEMatchingAdaptive && useDefaultMatchers {
+	// Runtime filtering can drop an entire OS package, including its file list.
+	_, filtered := sbom.Annotations[helpersv1.InstanceIDMetadataKey]
+	if g.matchingMode == config.CVEMatchingAdaptive && useDefaultMatchers && !filtered {
 		// A trusted vendor's feed covers what its OS packages installed. A binary no
 		// OS package owns (a Node.js or Go binary copied into /usr/local/bin, a JDK
 		// unpacked from a tarball) is in no vendor feed, and only the stock matcher's
 		// CPE matching can find its vulnerabilities, as it does with grype's CLI
 		// defaults. Owned binaries stay without CPE matching.
-		if unowned := unownedBinaries(s.Artifacts.Packages, s.Relationships, packages); len(unowned) > 0 {
+		relationships := s.Relationships
+		// An older producer cannot attest that an APK without files was empty.
+		// Its relationships suffice only if every APK has its own file evidence.
+		inventory := sbom.Annotations[domain.APKOwnershipAnnotation]
+		verified := inventory == domain.APKOwnershipComplete
+		if inventory == "" {
+			verified = completeAPKInventory(s.Artifacts.Packages, relationships, false)
+		}
+		if sbom.Imported() || !verified {
+			relationships = nil
+		}
+		if unowned := unownedBinaries(s.Artifacts.Packages, relationships, packages); len(unowned) > 0 {
 			cpeMatcher := grype.VulnerabilityMatcher{
 				VulnerabilityProvider: store,
 				Matchers:              []match.Matcher{stock.NewStockMatcher(stock.MatcherConfig{UseCPEs: true})},
@@ -846,7 +859,7 @@ func applyExternalVEX(
 
 // Increment when Kubevuln's matching policy changes results without a change
 // to the Grype version, vulnerability database, or configured matching mode.
-const grypeMatchingPolicyRevision = "2"
+const grypeMatchingPolicyRevision = "3"
 
 // Version returns Grype's version which is used to tag CVE manifests. It includes every
 // setting that changes the results, since the cache reuses a manifest of the same version.

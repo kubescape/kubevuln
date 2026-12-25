@@ -44,3 +44,10 @@ func TestImportedCVEDoesNotBypassTrustRevalidation(t *testing.T) {
 	require.NotNil(t, got.Content)
 	require.Empty(t, got.Annotations[domain.SBOMImportSource])
 }
+
+func TestAPKOwnershipFollowsInventory(t *testing.T) {
+	annotations := map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipComplete}
+	require.Equal(t, annotations, mergeInventoryAnnotations(annotations, nil, false))
+	require.NotContains(t, mergeInventoryAnnotations(annotations, nil, true), domain.APKOwnershipAnnotation)
+	require.Equal(t, domain.APKOwnershipComplete, annotations[domain.APKOwnershipAnnotation])
+}

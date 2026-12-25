@@ -435,7 +435,11 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 		return domainSBOM, err
 	}
 
-	// strip the SBOM to reduce size
+	// Record ownership while a missing list can still be distinguished
+	// from a package that legitimately installed no files.
+	if completeAPKInventory(syftSBOM.Artifacts.Packages, syftSBOM.Relationships, true) {
+		domainSBOM.Annotations[domain.APKOwnershipAnnotation] = domain.APKOwnershipComplete
+	}
 	v1beta1.StripSBOM(syftSBOM)
 	// check the size of the SBOM. This is necessarily a post-hoc check: Syft doesn't expose
 	// an incremental/streaming size hook to check maxSBOMSize during cataloging, only once

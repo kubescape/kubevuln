@@ -433,13 +433,20 @@ RPM's, say). That needs every file list: if an OS package that installed files
 read it from the package database or another tool left it out, or the SBOM
 has no file lists at all, no binary is treated as unowned and none is matched
 by CPE. Packages that installed nothing, such as `gpg-pubkey` or `basesystem`,
-need no list. SBOMs that kubevuln or node-agent generates have package-to-file
-relationships instead of the lists, and no installed size to notice a missing
-list by. The relationships are used when every OS package in the SBOM is an
-APK, as on `wolfi`, `chainguard` and `minimos` images, because an APK's files
-are part of its own database record. On other images, such as RHEL and its
-rebuilds or the dpkg-based `echo`, no binary in a generated SBOM is treated as
-unowned.
+need no list.
+
+Stripping an SBOM removes file lists and installed sizes. For an APK-only OS
+inventory, kubevuln checks package-to-file relationships before stripping and
+records `kubescape.io/apk-ownership: complete-v1` when every APK has file
+evidence or installed nothing. Without that annotation, as on older SBOMs,
+each APK needs its own file relationship. A missing APK file list with an
+unknown installed size prevents the extra binary matches. Imported SBOMs
+cannot supply this annotation as proof.
+
+A runtime-filtered SBOM may omit entire packages, including the package that
+owns a binary. The adaptive matcher skips the extra binary CPE pass on these
+subsets. This can omit a CPE-only finding from a runtime report even when it
+appears in the full image report.
 
 ### Backward compatibility
 

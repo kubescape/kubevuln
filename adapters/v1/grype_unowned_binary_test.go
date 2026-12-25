@@ -23,6 +23,7 @@ import (
 	"github.com/anchore/syft/syft/source"
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/registry"
+	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/kubevuln/config"
 	"github.com/kubescape/kubevuln/core/domain"
 	"github.com/kubescape/kubevuln/internal/syftmeta"
@@ -155,6 +156,8 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInStrippedSBOM(t *testing.T)
 	listlessRPM := rpmWithoutFileList("nodejs", "1:16.20.2-8.el9", 52_000_000)
 	bash := rpmOwning("bash", "5.1.8-9.el9", "/usr/bin/bash")
 	busybox := apkOwning("busybox", "1.36.1-r5", "/bin/busybox")
+	listlessAPK := syftPkg.Package{Name: "vendor-runtime", Type: syftPkg.ApkPkg, Metadata: syftPkg.ApkDBEntry{Package: "vendor-runtime", InstalledSize: 90_000}}
+	listlessAPK.SetID()
 	// An unpacked JDK is a binary with relationships to its own files. That does not make it owned.
 	ownFiles := nodeBinaryAt("18.0.0", "/opt/node/bin/node")
 	ownFiles.Metadata = syftPkg.JavaVMInstallation{Files: []string{"/opt/node/bin/node"}}
@@ -169,6 +172,7 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInStrippedSBOM(t *testing.T)
 		"a binary that lists its own files is":   {"wolfi", []syftPkg.Package{busybox, ownFiles}, found},
 		"a binary an APK owns is not":            {"wolfi", []syftPkg.Package{busybox, apkOwning("nodejs-16", "16.20.2-r0", "/usr/bin/node"), nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
 		// Another package's relationship must not make up for the list that is missing.
+		"an APK without its file list leaves ownership unknown":              {"wolfi", []syftPkg.Package{busybox, listlessAPK, nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
 		"a binary owned by an RPM without a file list is not":                {"rhel", []syftPkg.Package{bash, listlessRPM, nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
 		"a binary owned by an RPM without a file list next to an APK is not": {"wolfi", []syftPkg.Package{busybox, listlessRPM, nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
 		"a binary owned by a deb without a file list next to an APK is not":  {"wolfi", []syftPkg.Package{busybox, listlessDeb, nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
@@ -187,13 +191,26 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInStrippedSBOM(t *testing.T)
 					}
 				}
 			}
+			complete := completeAPKInventory(s.Artifacts.Packages, s.Relationships, true)
 			v1beta1.StripSBOM(&s)
 			doc, err := syftmeta.ToDomain(s)
 			require.NoError(t, err)
 			stripped := domain.SBOM{Name: "stripped", Content: doc}
+			assert.Equal(t, tc.want, scanIDs(t, config.CVEMatchingAdaptive, stripped), "legacy producers need file evidence for every APK")
+			if complete {
+				stripped.Annotations = map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipComplete}
+			}
 
 			require.Equal(t, found, scanIDs(t, config.CVEMatchingOn, stripped), "precondition: the binary reaches the matchers")
 			assert.Equal(t, tc.want, scanIDs(t, config.CVEMatchingAdaptive, stripped))
+			if len(tc.want) > 0 {
+				require.True(t, complete)
+				stripped.Annotations[domain.SBOMImportSource] = "oci-attestation-v1"
+				assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped), "an import cannot assert local inventory checks")
+				delete(stripped.Annotations, domain.SBOMImportSource)
+				stripped.Annotations[helpersv1.InstanceIDMetadataKey] = "runtime"
+				assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped), "filtered inventories cannot prove ownership")
+			}
 		})
 	}
 }
@@ -215,6 +232,27 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:900000\no:busybox\nF:bin\nR:busybox\n\n"),
 				"bin/busybox":          []byte("busybox"),
 				"usr/local/bin/node":   node,
+			},
+			on:       found,
+			adaptive: found,
+		},
+		"an installed APK without file records leaves ownership unknown": {
+			files: map[string][]byte{
+				"etc/os-release": []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
+				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:900000\no:busybox\nF:bin\nR:busybox\n\n" +
+					"P:vendor-runtime\nV:18.0.0-r0\nA:x86_64\nI:90000\no:vendor-runtime\n\n"),
+				"bin/busybox":  []byte("busybox"),
+				"usr/bin/node": node,
+			},
+			on: found,
+		},
+		"a zero-size package may legitimately own no files": {
+			files: map[string][]byte{
+				"etc/os-release": []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
+				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:900000\no:busybox\nF:bin\nR:busybox\n\n" +
+					"P:empty\nV:1.0-r0\nA:x86_64\nI:0\no:empty\n\n"),
+				"bin/busybox":        []byte("busybox"),
+				"usr/local/bin/node": node,
 			},
 			on:       found,
 			adaptive: found,

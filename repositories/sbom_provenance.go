@@ -12,6 +12,7 @@ import (
 func mergeInventoryAnnotations(existing, incoming map[string]string, replace bool) map[string]string {
 	base := maps.Clone(existing)
 	if replace {
+		delete(base, domain.APKOwnershipAnnotation)
 		for key := range base {
 			if strings.HasPrefix(key, domain.SBOMImportPrefix) {
 				delete(base, key)

@@ -79,16 +79,48 @@ func versionHasPrefix(v, prefix string) bool {
 	return !('0' <= next && next <= '9' || 'a' <= next && next <= 'z' || 'A' <= next && next <= 'Z')
 }
 
-// unownedBinaries returns the binary packages that demonstrably no OS package owns:
-// each has a location, and none of its locations is in an OS package's file list.
-// That only holds when the file lists are the whole ownership inventory, so it
-// returns none when one of them is missing (see osPackageFiles) or no OS package
-// lists any file. The SBOMs kubevuln and node-agent generate went through
-// v1beta1.StripSBOM, which removes the lists and the installed sizes but keeps the
-// package-to-file relationships syft made from the lists. Without the size a missing list
-// goes unnoticed, so the relationships only stand in for the lists when every OS package
-// is an APK: its files are lines of its own database record, while syft can keep an RPM or
-// a deb whose list it could not read.
+// Syft emits contains relationships for the installed files, but not
+// necessarily for directories. Track each APK separately. Another package's
+// files cannot fill in for an APK whose database record lost its file lines.
+func apkFileOwners(relationships []artifact.Relationship) map[artifact.ID]bool {
+	owners := map[artifact.ID]bool{}
+	for _, r := range relationships {
+		owner, fromPackage := r.From.(syftPkg.Package)
+		f, toFile := r.To.(file.Coordinates)
+		if fromPackage && toFile && f.RealPath != "" && r.Type == artifact.ContainsRelationship && owner.Type == syftPkg.ApkPkg {
+			owners[owner.ID()] = true
+		}
+	}
+	return owners
+}
+
+// Only the original catalog can distinguish a package that installed
+// nothing from an incomplete record. StripSBOM discards installed sizes.
+func completeAPKInventory(catalog *syftPkg.Collection, relationships []artifact.Relationship, beforeStrip bool) bool {
+	if catalog == nil {
+		return false
+	}
+	owners := apkFileOwners(relationships)
+	if len(owners) == 0 {
+		return false
+	}
+	complete := true
+	for p := range catalog.Enumerate() {
+		if !isOSPackageType(p.Type) {
+			continue
+		}
+		entry, ok := p.Metadata.(syftPkg.ApkDBEntry)
+		if p.Type != syftPkg.ApkPkg || !ok ||
+			(!owners[p.ID()] && (!beforeStrip || entry.InstalledSize != 0 || len(entry.Files) != 0)) {
+			complete = false
+		}
+	}
+	return complete
+}
+
+// unownedBinaries requires either the original file lists or relationships
+// covering every installed APK. Runtime subsets cannot
+// establish that an omitted package does not own the binary.
 func unownedBinaries(catalog *syftPkg.Collection, relationships []artifact.Relationship, packages []pkg.Package) []pkg.Package {
 	if catalog == nil {
 		return nil
