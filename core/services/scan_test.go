@@ -3828,10 +3828,14 @@ type vexRecordingCVERepository struct {
 	ports.CVERepository
 	vexCalls    []domain.CVEManifest
 	storeVEXErr error
+	onStoreVEX  func()
 }
 
 func (v *vexRecordingCVERepository) StoreVEX(ctx context.Context, cve domain.CVEManifest, cvep domain.CVEManifest, withRelevancy bool) error {
 	v.vexCalls = append(v.vexCalls, cve)
+	if v.onStoreVEX != nil {
+		v.onStoreVEX()
+	}
 	if v.storeVEXErr != nil {
 		return v.storeVEXErr
 	}
@@ -4029,7 +4033,14 @@ func TestScanService_CacheHit_PublishesVEXOwedByIncompleteLookup(t *testing.T) {
 		{name: "failed lookup, then a set that suppresses", wantIgnored: true, scans: []scan{
 			{lookupErr: errors.New("backend unreachable"), wantVEXCalls: 0},
 			{exceptions: ignoreA, wantVEXCalls: 1},
-			{exceptions: ignoreA, wantVEXCalls: 1},
+			{exceptions: ignoreA, wantVEXCalls: 2}, // removes the mark, see docs/VEX.md
+			{exceptions: ignoreA, wantVEXCalls: 2},
+		}},
+		{name: "publishing changed suppressions fails once", wantIgnored: true, scans: []scan{
+			{lookupErr: errors.New("backend unreachable"), wantVEXCalls: 0},
+			{exceptions: ignoreA, storeVEXErr: errors.New("storage unavailable"), wantVEXCalls: 1},
+			{exceptions: ignoreA, wantVEXCalls: 2},
+			{exceptions: ignoreA, wantVEXCalls: 2},
 		}},
 		{name: "partial lookup, then the same set", wantIgnored: true, scans: []scan{
 			{exceptions: ignoreA, lookupErr: domain.ErrExceptionsDegraded, wantVEXCalls: 0},
@@ -4103,6 +4114,36 @@ func TestScanService_CacheHit_PublishesVEXOwedByIncompleteLookup(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Another scan can store a newer manifest, with its own owed document, while this one publishes.
+// Removing this scan's mark must not undo that.
+func TestScanService_CacheHit_ClearingVEXPendingKeepsConcurrentManifest(t *testing.T) {
+	platform := &recordingPlatform{getExceptionsErr: errors.New("backend unreachable")}
+	store := repositories.NewFakeAPIServerStorage("kubescape")
+	repo := &vexRecordingCVERepository{CVERepository: store}
+	scanner := &timestampTestScanner{dbVersion: "A", reportTime: reportTimeForTest()}
+	s, _, _, _, ctx := newScanCVETestServiceVEX(t, platform, repo, scanner, true)
+	require.NoError(t, s.ScanCVE(ctx))
+
+	manifests := store.StorageClient.VulnerabilityManifests("kubescape")
+	repo.onStoreVEX = func() {
+		newer, err := manifests.Get(ctx, "imageSlug", metav1.GetOptions{})
+		require.NoError(t, err)
+		newer.ResourceVersion = "newer"
+		newer.Spec.Payload.IgnoredMatches = []v1beta1.IgnoredMatch{{Match: newer.Spec.Payload.Matches[0]}}
+		newer.Spec.Payload.Matches = nil
+		_, err = manifests.Update(ctx, newer, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
+	platform.getExceptionsErr = nil
+	require.NoError(t, s.ScanCVE(ctx))
+	require.Len(t, repo.vexCalls, 1)
+
+	stored, err := manifests.Get(ctx, "imageSlug", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Len(t, stored.Spec.Payload.IgnoredMatches, 1, "the newer suppression must survive")
+	assert.Contains(t, stored.Annotations, "kubescape.io/vex-pending", "the newer manifest is still owed a document")
 }
 
 // getSBOM discards an SBOM that was rejected under limits which have since changed, so a

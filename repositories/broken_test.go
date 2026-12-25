@@ -57,6 +57,12 @@ func TestBrokenStore_StoreCVESummaryStub(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestBrokenStore_ClearVEXPending(t *testing.T) {
+	b := NewBrokenStorage()
+	err := b.ClearVEXPending(context.TODO(), domain.CVEManifest{})
+	assert.Error(t, err)
+}
+
 func TestBrokenStore_StoreVEX(t *testing.T) {
 	b := NewBrokenStorage()
 	err := b.StoreVEX(context.TODO(), domain.CVEManifest{}, domain.CVEManifest{}, false)

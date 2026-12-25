@@ -976,7 +976,7 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 				}
 			}
 			if exceptionsComplete || !hasRemovals {
-				filteredCve.VEXPending = s.vexGeneration && !exceptionsComplete || cve.VEXPending && !publishVEX
+				filteredCve.VEXPending = s.vexGeneration && !exceptionsComplete || cve.VEXPending
 				if err := s.cveRepository.StoreCVE(ctx, filteredCve, false); err != nil {
 					// not tagged as manifestStoreError: the image's manifest is already stored,
 					// only stale. Marking it would skip the image on every later pass and a
@@ -1007,9 +1007,8 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 			// The suppressions are the ones already stored, but the scan that stored them
 			// could not publish them.
 			if s.storeVEX(ctx, filteredCve, filteredCve, false, imageSlug) {
-				filteredCve.VEXPending = false
-				if err := s.cveRepository.StoreCVE(ctx, filteredCve, false); err != nil {
-					return cve, filteredCve, exceptionsComplete, fmt.Errorf("storing cached CVE %q: %w", cve.Name, err)
+				if err := s.cveRepository.ClearVEXPending(ctx, cve); err != nil {
+					return cve, filteredCve, exceptionsComplete, fmt.Errorf("clearing pending VEX of cached CVE %q: %w", cve.Name, err)
 				}
 			}
 		}

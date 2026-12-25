@@ -22,6 +22,8 @@ type CVERepository interface {
 	GetCVE(ctx context.Context, name, SBOMCreatorVersion, CVEScannerVersion, CVEDBVersion string) (domain.CVEManifest, error)
 	GetCVESummary(ctx context.Context) (*v1beta1.VulnerabilityManifestSummary, error)
 	StoreCVE(ctx context.Context, cve domain.CVEManifest, withRelevancy bool) error
+	// ClearVEXPending unsets VEXPending on the stored manifest, unless it changed since cve was read.
+	ClearVEXPending(ctx context.Context, cve domain.CVEManifest) error
 	StoreCVESummary(ctx context.Context, cve domain.CVEManifest, cvep domain.CVEManifest, withRelevancy bool) error
 	StoreCVESummaryStub(ctx context.Context, status string) error
 	StoreVEX(ctx context.Context, cve domain.CVEManifest, cvep domain.CVEManifest, withRelevancy bool) error
