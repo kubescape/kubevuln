@@ -4771,7 +4771,7 @@ func (*adaptiveTestScanner) Version() string { return "grype-vendors-new-matchin
 func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 	for _, scenario := range []string{
 		"image", "workload", "first workload scan", "cached image only", "status stub", "relevancy failure",
-		"existing summary only", "image retry", "registry retry", "partial suppression retry",
+		"existing summary only", "image retry", "registry retry", "partial suppression retry", "changing exceptions",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			platform := &recordingPlatform{getExceptionsErr: domain.ErrExceptionsDegraded}
@@ -4813,7 +4813,11 @@ func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 				require.Equal(t, workload.ImageSlug, summary.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name)
 				require.Empty(t, summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name)
 				return
-			case "first workload scan", "cached image only", "status stub":
+			case "first workload scan", "cached image only", "status stub", "changing exceptions":
+				if scenario == "changing exceptions" {
+					// A second lookup in the same scan would drop the suppression from the runtime result.
+					s.platform = &sequentialExceptionsPlatform{exceptions: []domain.CVEExceptions{exceptionPolicyForTest("CVE-A"), {}}}
+				}
 				expectedScans := 2
 				if scenario == "cached image only" {
 					require.NoError(t, repo.StoreCVE(ctx, domain.CVEManifest{
@@ -4837,8 +4841,13 @@ func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 				require.Equal(t, workload.ImageSlug, refs.ImageVulnerabilitiesObj.Name)
 				require.NotEmpty(t, refs.WorkloadVulnerabilitiesObj.Name)
 				for _, name := range []string{refs.ImageVulnerabilitiesObj.Name, refs.WorkloadVulnerabilitiesObj.Name} {
-					_, err := repo.StorageClient.VulnerabilityManifests("custom-storage").Get(ctx, name, metav1.GetOptions{})
+					manifest, err := repo.StorageClient.VulnerabilityManifests("custom-storage").Get(ctx, name, metav1.GetOptions{})
 					require.NoError(t, err)
+					if scenario == "changing exceptions" {
+						ignored := manifest.Spec.Payload.IgnoredMatches
+						require.Len(t, ignored, 1, "both manifests must use the same exceptions")
+						require.Equal(t, "CVE-A", ignored[0].Match.Vulnerability.ID)
+					}
 				}
 				return
 			}
