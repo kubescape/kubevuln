@@ -58,6 +58,35 @@ func TestIngestorIngestBatchKeepsSuccessfulSources(t *testing.T) {
 	batch.Cleanup()
 }
 
+// Every document here passes vexvalidate, but Grype's OpenVEX loader accepts only the first.
+func TestIngestorIngestBatchRejectsUnloadableOpenVEX(t *testing.T) {
+	documents := map[string]string{
+		"/valid":               validOpenVEX,
+		"/no-timestamp":        strings.Replace(validOpenVEX, `"timestamp": "2026-01-01T00:00:00Z",`, "", 1),
+		"/unversioned-context": strings.Replace(validOpenVEX, "/ns/v0.2.0", "/ns", 1),
+		"/unknown-version":     strings.Replace(validOpenVEX, "/ns/v0.2.0", "/ns/v0.2.1", 1),
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(documents[r.URL.Path]))
+	}))
+	defer server.Close()
+
+	ingestor := Ingestor{Fetcher: &safefetch.Fetcher{Client: server.Client(), MaxBytes: 1 << 20}}
+	batch := ingestor.IngestBatch(context.Background(), []Source{
+		{URL: server.URL + "/valid"},
+		{URL: server.URL + "/no-timestamp"},
+		{URL: server.URL + "/unversioned-context"},
+		{URL: server.URL + "/unknown-version"},
+	})
+	defer batch.Cleanup()
+
+	require.Len(t, batch.Documents, 1)
+	require.Len(t, batch.Failures, 3)
+	require.Equal(t, server.URL+"/no-timestamp", batch.Failures[0].URL)
+	require.Equal(t, server.URL+"/unversioned-context", batch.Failures[1].URL)
+	require.Equal(t, server.URL+"/unknown-version", batch.Failures[2].URL)
+}
+
 func TestIngestorIngestBatchEmptySources(t *testing.T) {
 	batch := (Ingestor{}).IngestBatch(context.Background(), nil)
 

@@ -9,6 +9,7 @@ import (
 	"github.com/kubescape/kubevuln/internal/vexbatch"
 	"github.com/kubescape/kubevuln/internal/vexdoc"
 	"github.com/kubescape/kubevuln/internal/vexvalidate"
+	"github.com/openvex/go-vex/pkg/vex"
 )
 
 // Source describes an external VEX document source.
@@ -36,6 +37,14 @@ func (d Document) BatchDocument() (vexbatch.Document, func(), error) {
 	path, cleanup, err := vexdoc.WriteToTempFile(d.Data)
 	if err != nil {
 		return vexbatch.Document{}, func() {}, err
+	}
+
+	if format == vexbatch.FormatOpenVEX {
+		// Grype merges all OpenVEX files in one call, so one it cannot load fails the batch.
+		if _, err := vex.MergeFiles([]string{path}); err != nil {
+			cleanup()
+			return vexbatch.Document{}, func() {}, fmt.Errorf("loading OpenVEX document: %w", err)
+		}
 	}
 
 	return vexbatch.Document{Format: format, Path: path}, cleanup, nil
