@@ -925,9 +925,8 @@ func (s *ScanService) storeCVESummary(ctx context.Context, cve, cvep domain.CVEM
 const incompleteExceptions = "kubescape.io/incomplete-exceptions"
 
 func markExceptionLookup(cve domain.CVEManifest, incomplete bool) domain.CVEManifest {
-	if !incomplete && cve.Annotations[incompleteExceptions] == "" {
-		return cve
-	}
+	// Storage merges annotations. A fresh complete scan must explicitly
+	// replace a previous partial marker even if the new payload lacks it.
 	annotations := make(map[string]string, len(cve.Annotations)+1)
 	maps.Copy(annotations, cve.Annotations)
 	annotations[incompleteExceptions] = strconv.FormatBool(incomplete)
@@ -1008,7 +1007,10 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 		curIgnored := v1.IgnoredMatchKeys(filteredCve.Content)
 		preserveRelevancy := maps.Equal(prevIgnored, curIgnored)
 		refreshFromCache := false
-		if !preserveRelevancy {
+		// A successful retry may confirm the very same suppressions as the
+		// partial lookup. Persist that confirmation even when the set is unchanged.
+		confirmed := exceptions.complete && cachedCve.Annotations[incompleteExceptions] == "true"
+		if !preserveRelevancy || confirmed {
 			// Persist additions freely, but never persist removals when the
 			// exception set is incomplete: a transient SecurityException CRD
 			// list failure must not look like a deletion and wipe suppression

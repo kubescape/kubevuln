@@ -4771,7 +4771,7 @@ func (*adaptiveTestScanner) Version() string { return "grype-vendors-new-matchin
 func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 	for _, scenario := range []string{
 		"image", "workload", "first workload scan", "cached image only", "status stub", "relevancy failure",
-		"existing summary only", "image retry", "registry retry", "partial suppression retry", "changing exceptions",
+		"existing summary only", "image retry", "registry retry", "partial suppression retry", "complete cache retry", "complete rescan", "changing exceptions",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			platform := &recordingPlatform{getExceptionsErr: domain.ErrExceptionsDegraded}
@@ -4783,7 +4783,7 @@ func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 			switch scenario {
 			case "registry retry":
 				scan = s.ScanRegistry
-			case "partial suppression retry":
+			case "partial suppression retry", "complete cache retry", "complete rescan":
 				platform.exceptions = exceptionPolicyForTest("CVE-B")
 				platform.exceptions[0].Attributes = map[string]interface{}{"sourceKind": "SecurityException"}
 			case "image", "image retry":
@@ -4873,6 +4873,24 @@ func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, before, after)
 			if scenario != "image" && scenario != "workload" {
+				if scenario == "complete cache retry" || scenario == "complete rescan" {
+					platform.getExceptionsErr = nil
+					if scenario == "complete rescan" {
+						// A new scan does not inherit the previous manifest's annotations.
+						fresh, err := scanner.ScanSBOM(ctx, domain.SBOM{Name: old.Name, SBOMCreatorVersion: sbomVer, Annotations: map[string]string{}})
+						require.NoError(t, err)
+						require.NoError(t, s.storeFilteredCVE(ctx, fresh, old.Name))
+					} else {
+						require.NoError(t, scan(ctx))
+						require.Len(t, scanner.names, 1)
+					}
+					stored, err := repo.StorageClient.VulnerabilityManifests("custom-storage").Get(ctx, old.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					require.NotEqual(t, "true", stored.Annotations[incompleteExceptions])
+					require.Len(t, stored.Spec.Payload.IgnoredMatches, 1)
+					require.Equal(t, "CVE-B", stored.Spec.Payload.IgnoredMatches[0].Match.Vulnerability.ID)
+					return
+				}
 				if scenario == "partial suppression retry" {
 					cached, err := repo.GetCVE(ctx, old.Name, sbomVer, s.cveCacheVersion(), dbVer)
 					require.NoError(t, err)
