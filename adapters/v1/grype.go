@@ -589,7 +589,7 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 		// unpacked from a tarball) is in no vendor feed, and only the stock matcher's
 		// CPE matching can find its vulnerabilities, as it does with grype's CLI
 		// defaults. Owned binaries stay without CPE matching.
-		if unowned := unownedBinaries(s.Artifacts.Packages, packages); len(unowned) > 0 {
+		if unowned := unownedBinaries(s.Artifacts.Packages, s.Relationships, packages); len(unowned) > 0 {
 			cpeMatcher := grype.VulnerabilityMatcher{
 				VulnerabilityProvider: store,
 				Matchers:              []match.Matcher{stock.NewStockMatcher(stock.MatcherConfig{UseCPEs: true})},
@@ -846,7 +846,7 @@ func applyExternalVEX(
 
 // Increment when Kubevuln's matching policy changes results without a change
 // to the Grype version, vulnerability database, or configured matching mode.
-const grypeMatchingPolicyRevision = "1"
+const grypeMatchingPolicyRevision = "2"
 
 // Version returns Grype's version which is used to tag CVE manifests. It includes every
 // setting that changes the results, since the cache reuses a manifest of the same version.

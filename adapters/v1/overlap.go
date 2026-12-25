@@ -83,13 +83,18 @@ func versionHasPrefix(v, prefix string) bool {
 // each has a location, and none of its locations is in an OS package's file list.
 // That only holds when the file lists are the whole ownership inventory, so it
 // returns none when one of them is missing (see osPackageFiles) or no OS package
-// lists any file.
-func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.Package {
+// lists any file. The SBOMs kubevuln and node-agent generate went through
+// v1beta1.StripSBOM, which removes the lists and the installed sizes but keeps the
+// package-to-file relationships syft made from the lists. Without the size a missing list
+// goes unnoticed, so the relationships only stand in for the lists when every OS package
+// is an APK: its files are lines of its own database record, while syft can keep an RPM or
+// a deb whose list it could not read.
+func unownedBinaries(catalog *syftPkg.Collection, relationships []artifact.Relationship, packages []pkg.Package) []pkg.Package {
 	if catalog == nil {
 		return nil
 	}
 	owned := map[string]bool{}
-	inventoryComplete := true
+	inventoryComplete, onlyAPKs := true, true
 	// Read the enumeration to its end even once a list is missing: Enumerate sends on an
 	// unbuffered channel and holds the collection's read lock until it is drained, so
 	// leaving the loop early would leak its goroutine and the collection with it.
@@ -97,6 +102,7 @@ func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.
 		if !inventoryComplete || !isOSPackageType(p.Type) {
 			continue
 		}
+		onlyAPKs = onlyAPKs && p.Type == syftPkg.ApkPkg
 		files, complete := osPackageFiles(p.Metadata)
 		if !complete {
 			inventoryComplete = false
@@ -104,6 +110,15 @@ func unownedBinaries(catalog *syftPkg.Collection, packages []pkg.Package) []pkg.
 		}
 		for _, f := range files {
 			owned[f] = true
+		}
+	}
+	if len(owned) == 0 && onlyAPKs {
+		for _, r := range relationships {
+			owner, fromPackage := r.From.(syftPkg.Package)
+			f, toFile := r.To.(file.Coordinates)
+			if fromPackage && toFile && r.Type == artifact.ContainsRelationship && owner.Type == syftPkg.ApkPkg {
+				owned[f.RealPath] = true
+			}
 		}
 	}
 	if !inventoryComplete || len(owned) == 0 {

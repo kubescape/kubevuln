@@ -433,7 +433,13 @@ RPM's, say). That needs every file list: if an OS package that installed files
 read it from the package database or another tool left it out, or the SBOM
 has no file lists at all, no binary is treated as unowned and none is matched
 by CPE. Packages that installed nothing, such as `gpg-pubkey` or `basesystem`,
-need no list.
+need no list. SBOMs that kubevuln or node-agent generates have package-to-file
+relationships instead of the lists, and no installed size to notice a missing
+list by. The relationships are used when every OS package in the SBOM is an
+APK, as on `wolfi`, `chainguard` and `minimos` images, because an APK's files
+are part of its own database record. On other images, such as RHEL and its
+rebuilds or the dpkg-based `echo`, no binary in a generated SBOM is treated as
+unowned.
 
 ### Backward compatibility
 

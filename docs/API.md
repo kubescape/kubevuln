@@ -187,7 +187,7 @@ Syft adapter. `scanMode` is how you tell which one is running.
 {
   "scanMode": "sidecar",
   "sbomCreatorVersion": "v1.55.0",
-  "cveScannerVersion": "v0.121.0-matching-adaptive-policy-1-ignore-kernel-headers",
+  "cveScannerVersion": "v0.121.0-matching-adaptive-policy-2-ignore-kernel-headers",
   "cveDBVersion": "5e8b0e2c9f",
   "scanTimeout": "5m0s",
   "scannerReadinessTimeout": "1m0s",

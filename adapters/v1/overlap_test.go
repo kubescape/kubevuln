@@ -101,22 +101,22 @@ func TestUnownedBinaries(t *testing.T) {
 	syftPkgs := []syftPkg.Package{rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), owned, unowned}
 	packages := pkg.FromPtrs(removePackagesByOverlap(fromSBOM(rhel, syftPkgs...)))
 
-	got := unownedBinaries(syftPkg.NewCollection(syftPkgs...), packages)
+	got := unownedBinaries(syftPkg.NewCollection(syftPkgs...), nil, packages)
 	require.Len(t, got, 1)
 	assert.Equal(t, "/opt/nginx/sbin/nginx", got[0].Locations.ToSlice()[0].RealPath)
 
 	listless := syftPkg.Package{Name: "openssl", Version: "3.2.2-6.el10", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "openssl", Size: 1_900_000}}
 	listless.SetID()
 	partial := append(slices.Clone(syftPkgs), listless)
-	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(partial...), packages), "an RPM that installed files has no list: the inventory is incomplete")
-	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(listless, unowned), pkg.FromPtrs(fromSBOM(rhel, listless, unowned))), "no file lists: none can be told unowned")
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(partial...), nil, packages), "an RPM that installed files has no list: the inventory is incomplete")
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(listless, unowned), nil, pkg.FromPtrs(fromSBOM(rhel, listless, unowned))), "no file lists: none can be told unowned")
 	noMetadata := syftPkg.Package{Name: "zlib", Version: "1.2.11-40.el9", Type: syftPkg.RpmPkg}
 	noMetadata.SetID()
-	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), noMetadata)...), packages), "an RPM without database metadata: ownership unknown")
+	assert.Empty(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), noMetadata)...), nil, packages), "an RPM without database metadata: ownership unknown")
 	empty := syftPkg.Package{Name: "basesystem", Version: "11-13.el9", Type: syftPkg.RpmPkg, Metadata: syftPkg.RpmDBEntry{Name: "basesystem"}}
 	empty.SetID()
-	assert.Len(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), empty)...), packages), 1, "an RPM that installed nothing needs no list")
-	assert.Empty(t, unownedBinaries(nil, packages))
+	assert.Len(t, unownedBinaries(syftPkg.NewCollection(append(slices.Clone(syftPkgs), empty)...), nil, packages), 1, "an RPM that installed nothing needs no list")
+	assert.Empty(t, unownedBinaries(nil, nil, packages))
 }
 
 // Collection.Enumerate sends on an unbuffered channel while it holds the collection's read
@@ -130,7 +130,7 @@ func TestUnownedBinariesDrainsTheEnumerationWhenAFileListIsMissing(t *testing.T)
 	// one without a list.
 	catalog := syftPkg.NewCollection(listless, rpmOwning("nginx", "1.26.3-16.el10_3.3", nginxPath), rpmOwning("bash", "5.2.26-6.el10", "/usr/bin/bash"))
 
-	require.Empty(t, unownedBinaries(catalog, nil))
+	require.Empty(t, unownedBinaries(catalog, nil, nil))
 
 	added := make(chan struct{})
 	go func() {

@@ -3,11 +3,17 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/anchore/grype/grype/version"
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/anchore/grype/grype/vulnerability/mock"
+	"github.com/anchore/syft/syft/artifact"
 	"github.com/anchore/syft/syft/cpe"
 	"github.com/anchore/syft/syft/file"
 	"github.com/anchore/syft/syft/format/syftjson"
@@ -15,8 +21,11 @@ import (
 	syftPkg "github.com/anchore/syft/syft/pkg"
 	"github.com/anchore/syft/syft/sbom"
 	"github.com/anchore/syft/syft/source"
+	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/kubescape/kubevuln/config"
 	"github.com/kubescape/kubevuln/core/domain"
+	"github.com/kubescape/kubevuln/internal/syftmeta"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -73,7 +82,7 @@ func nodeCVEProvider() vulnerability.Provider {
 
 func scanIDs(t *testing.T, mode config.CVEMatchingMode, s domain.SBOM) []string {
 	t.Helper()
-	g := NewGrypeAdapter("", mode, []string{"redhat"})
+	g := NewGrypeAdapter("", mode, []string{"redhat", "wolfi", "echo"})
 	g.store, g.dbStatus = nodeCVEProvider(), &vulnerability.ProviderStatus{}
 	report, err := g.ScanSBOM(context.Background(), s)
 	require.NoError(t, err)
@@ -131,4 +140,118 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesByCPE(t *testing.T) {
 		s := rhelSBOM(t, bash, rpmWithoutFileList("basesystem", "11-13.el9", 0), nodeBinaryAt("18.0.0", "/usr/local/bin/node"))
 		assert.Equal(t, found, scanIDs(t, config.CVEMatchingAdaptive, s))
 	})
+}
+
+// The SBOMs above keep the OS packages' file lists and installed sizes. StripSBOM removes
+// both and leaves the relationships syft made from the lists.
+func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInStrippedSBOM(t *testing.T) {
+	apkOwning := func(name, ver, path string) syftPkg.Package {
+		p := syftPkg.Package{Name: name, Version: ver, Type: syftPkg.ApkPkg, Metadata: syftPkg.ApkDBEntry{Package: name, Version: ver, InstalledSize: 900_000, Files: []syftPkg.ApkFileRecord{{Path: path}}}}
+		p.SetID()
+		return p
+	}
+	listlessDeb := syftPkg.Package{Name: "nodejs", Version: "16.20.2-1", Type: syftPkg.DebPkg, Metadata: syftPkg.DpkgDBEntry{Package: "nodejs", Version: "16.20.2-1", InstalledSize: 90_000}}
+	listlessDeb.SetID()
+	listlessRPM := rpmWithoutFileList("nodejs", "1:16.20.2-8.el9", 52_000_000)
+	bash := rpmOwning("bash", "5.1.8-9.el9", "/usr/bin/bash")
+	busybox := apkOwning("busybox", "1.36.1-r5", "/bin/busybox")
+	// An unpacked JDK is a binary with relationships to its own files. That does not make it owned.
+	ownFiles := nodeBinaryAt("18.0.0", "/opt/node/bin/node")
+	ownFiles.Metadata = syftPkg.JavaVMInstallation{Files: []string{"/opt/node/bin/node"}}
+	found := []string{"CVE-2024-27983 node 18.0.0"}
+
+	for name, tc := range map[string]struct {
+		distro string
+		pkgs   []syftPkg.Package
+		want   []string
+	}{
+		"a binary no APK owns is matched by CPE": {"wolfi", []syftPkg.Package{busybox, nodeBinaryAt("18.0.0", "/usr/local/bin/node")}, found},
+		"a binary that lists its own files is":   {"wolfi", []syftPkg.Package{busybox, ownFiles}, found},
+		"a binary an APK owns is not":            {"wolfi", []syftPkg.Package{busybox, apkOwning("nodejs-16", "16.20.2-r0", "/usr/bin/node"), nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
+		// Another package's relationship must not make up for the list that is missing.
+		"a binary owned by an RPM without a file list is not":                {"rhel", []syftPkg.Package{bash, listlessRPM, nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
+		"a binary owned by an RPM without a file list next to an APK is not": {"wolfi", []syftPkg.Package{busybox, listlessRPM, nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
+		"a binary owned by a deb without a file list next to an APK is not":  {"wolfi", []syftPkg.Package{busybox, listlessDeb, nodeBinaryAt("18.0.0", "/usr/bin/node")}, nil},
+		// It cannot be told from the RPM's binary above.
+		"a binary no RPM owns is not": {"rhel", []syftPkg.Package{bash, nodeBinaryAt("18.0.0", "/usr/local/bin/node")}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := sbom.SBOM{
+				Artifacts: sbom.Artifacts{Packages: syftPkg.NewCollection(tc.pkgs...), LinuxDistribution: &linux.Release{ID: tc.distro}},
+				Source:    source.Description{Metadata: source.DirectoryMetadata{Path: "/test"}},
+			}
+			for _, p := range tc.pkgs {
+				if owner, ok := p.Metadata.(syftPkg.FileOwner); ok {
+					for _, f := range owner.OwnedFiles() {
+						s.Relationships = append(s.Relationships, artifact.Relationship{From: p, To: file.NewCoordinates(f, ""), Type: artifact.ContainsRelationship})
+					}
+				}
+			}
+			v1beta1.StripSBOM(&s)
+			doc, err := syftmeta.ToDomain(s)
+			require.NoError(t, err)
+			stripped := domain.SBOM{Name: "stripped", Content: doc}
+
+			require.Equal(t, found, scanIDs(t, config.CVEMatchingOn, stripped), "precondition: the binary reaches the matchers")
+			assert.Equal(t, tc.want, scanIDs(t, config.CVEMatchingAdaptive, stripped))
+		})
+	}
+}
+
+func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T) {
+	node := []byte("\x7fELF\x00node.js/v18.0.0\x00")
+	found := []string{"CVE-2024-27983 node 18.0.0"}
+	server := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer server.Close()
+
+	for name, tc := range map[string]struct {
+		files    map[string][]byte
+		on       []string
+		adaptive []string
+	}{
+		"a binary no APK owns is matched by CPE": {
+			files: map[string][]byte{
+				"etc/os-release":       []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
+				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:900000\no:busybox\nF:bin\nR:busybox\n\n"),
+				"bin/busybox":          []byte("busybox"),
+				"usr/local/bin/node":   node,
+			},
+			on:       found,
+			adaptive: found,
+		},
+		// syft itself leaves out a binary that is in an OS package's file list.
+		"a binary an APK owns is not in the SBOM": {
+			files: map[string][]byte{
+				"etc/os-release":       []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
+				"lib/apk/db/installed": []byte("P:app\nV:1.0-r0\nA:x86_64\nI:90000000\no:app\nF:usr/bin\nR:node\n\n"),
+				"usr/bin/node":         node,
+			},
+		},
+		// The nodejs deb installed /usr/bin/node, but its md5sums file is not in the image.
+		"a binary owned by a deb without a file list is not": {
+			files: map[string][]byte{
+				"etc/os-release": []byte("ID=echo\nNAME=Echo\nVERSION_ID=1\n"),
+				"var/lib/dpkg/status": []byte("Package: libc6\nStatus: install ok installed\nArchitecture: amd64\nInstalled-Size: 13000\nVersion: 2.41-12+e1\n\n" +
+					"Package: nodejs\nStatus: install ok installed\nArchitecture: amd64\nInstalled-Size: 90000\nVersion: 18.0.0-1+e5\n\n"),
+				"var/lib/dpkg/info/libc6.md5sums": []byte("d41d8cd98f00b204e9800998ecf8427e  usr/lib/libc.so.6\n"),
+				"usr/lib/libc.so.6":               []byte("libc"),
+				"usr/bin/node":                    node,
+			},
+			on: found,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			img, err := crane.Image(tc.files)
+			require.NoError(t, err)
+			ref := strings.TrimPrefix(server.URL, "http://") + "/app:v1"
+			require.NoError(t, crane.Push(img, ref))
+
+			s, err := NewSyftAdapter(time.Minute, 512<<20, 20<<20, false, nil).CreateSBOM(context.Background(), "app", "", ref, domain.RegistryOptions{InsecureUseHTTP: true})
+			require.NoError(t, err)
+			require.NotNil(t, s.Content)
+
+			require.Equal(t, tc.on, scanIDs(t, config.CVEMatchingOn, s), "precondition: what reaches the matchers")
+			assert.Equal(t, tc.adaptive, scanIDs(t, config.CVEMatchingAdaptive, s))
+		})
+	}
 }
