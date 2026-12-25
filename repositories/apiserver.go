@@ -1044,14 +1044,15 @@ func (a *APIServerStore) GetCVE(ctx context.Context, name, SBOMCreatorVersion, C
 	logger.L().Debug("got CVE manifest from storage",
 		helpers.String("name", name))
 	return domain.CVEManifest{
-		Name:               name,
-		ReportCreatedAt:    manifest.Spec.Metadata.Report.CreatedAt.Time,
-		Annotations:        manifest.Annotations,
-		Labels:             manifest.Labels,
-		SBOMCreatorVersion: SBOMCreatorVersion,
-		CVEScannerVersion:  CVEScannerVersion,
-		CVEDBVersion:       CVEDBVersion,
-		Content:            &manifest.Spec.Payload,
+		Name:                  name,
+		CachedResourceVersion: manifest.ResourceVersion,
+		ReportCreatedAt:       manifest.Spec.Metadata.Report.CreatedAt.Time,
+		Annotations:           manifest.Annotations,
+		Labels:                manifest.Labels,
+		SBOMCreatorVersion:    SBOMCreatorVersion,
+		CVEScannerVersion:     CVEScannerVersion,
+		CVEDBVersion:          CVEDBVersion,
+		Content:               &manifest.Spec.Payload,
 	}, nil
 }
 func (a *APIServerStore) GetCVESummary(ctx context.Context) (*v1beta1.VulnerabilityManifestSummary, error) {
@@ -1141,6 +1142,22 @@ func (a *APIServerStore) StoreCVE(ctx context.Context, cve domain.CVEManifest, w
 		if errors.IsAlreadyExists(err) {
 			return fmt.Errorf("preserving %q after incomplete exception lookup: %w", manifest.Name, domain.ErrExceptionsDegraded)
 		}
+		return err
+	}
+	if cve.CachedResourceVersion != "" {
+		// Retrying createOrUpdate with a newer resourceVersion would apply
+		// the old payload to a different scan. Let the caller re-evaluate it.
+		store := a.StorageClient.VulnerabilityManifests(a.Namespace)
+		current, err := store.Get(ctx, cve.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.ResourceVersion != cve.CachedResourceVersion {
+			return errors.NewConflict(v1beta1.Resource("vulnerabilitymanifests"), cve.Name, fmt.Errorf("cached scan superseded"))
+		}
+		current.Annotations = mergeInventoryAnnotations(current.Annotations, manifest.Annotations, true)
+		current.Spec.Payload = manifest.Spec.Payload
+		_, err = store.Update(ctx, current, metav1.UpdateOptions{})
 		return err
 	}
 	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifests(a.Namespace),

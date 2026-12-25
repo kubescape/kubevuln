@@ -1054,6 +1054,34 @@ func TestScanService_RememberOversizedCVE_OnlyTagsManifestStore(t *testing.T) {
 	assert.False(t, remembered("image-b", "v2"))
 }
 
+func TestReconcileCachedCVERechecksSupersededManifest(t *testing.T) {
+	repo := repositories.NewFakeAPIServerStorage("kubescape")
+	s, _, _, _, ctx := newScanCVETestService(t, &recordingPlatform{}, repo, nil)
+	store := repo.StorageClient.VulnerabilityManifests("kubescape")
+	original := &v1beta1.VulnerabilityManifest{ObjectMeta: metav1.ObjectMeta{
+		Name: "image", ResourceVersion: "1", Annotations: map[string]string{incompleteExceptions: "true"},
+	}}
+	_, err := store.Create(ctx, original, metav1.CreateOptions{})
+	require.NoError(t, err)
+	cached, err := repo.GetCVE(ctx, "image", "", "", "")
+	require.NoError(t, err)
+	require.NotNil(t, cached.Content)
+
+	// A second scan commits a newer result while the first confirms its exceptions.
+	newer := original.DeepCopy()
+	newer.ResourceVersion = "2"
+	newer.Spec.Payload.Matches = []v1beta1.Match{matchForTest("CVE-B")}
+	_, err = store.Update(ctx, newer, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, filtered, _, err := s.reconcileCachedCVE(ctx, cached, "image", false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"CVE-B"}, matchIDs(filtered.Content.Matches))
+	got, err := store.Get(ctx, "image", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, newer.Spec, got.Spec)
+	require.Equal(t, "false", got.Annotations[incompleteExceptions])
+}
+
 // TestScanService_ReconcileCachedCVE_StoreTooLargeStaysRetryable covers the call site, not just
 // the helper: a 413 while rewriting an already-stored cached manifest must not mark the image as
 // unscannable, otherwise the skip at the top of ScanCP would keep a removed exception from ever
@@ -2979,6 +3007,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			{name: "changed exceptions invalidate relevancy", sameImage: true, suppressed: true, deletedException: true},
 			{name: "failed exceptions preserve stored counts", suppressed: true, exceptionErr: errors.New("exception lookup failed")},
 			{name: "degraded exceptions preserve stored counts", suppressed: true, exceptionErr: domain.ErrExceptionsDegraded},
+			{name: "degraded exceptions refresh unchanged complete image", exceptionErr: domain.ErrExceptionsDegraded},
 			{name: "degraded exceptions preserve same-image relevancy", sameImage: true, suppressed: true, exceptionErr: domain.ErrExceptionsDegraded},
 		} {
 			t.Run(flow+"/"+tc.name, func(t *testing.T) {

@@ -36,6 +36,10 @@ type CVEManifest struct {
 	// incomplete exception set. It is a write constraint, never report data.
 	CreateOnly bool `json:"-"`
 
+	// CachedResourceVersion binds exception-only updates to the report that
+	// was evaluated. Fresh scans leave it empty.
+	CachedResourceVersion string `json:"-"`
+
 	// ReportCreatedAt is the successful vulnerability evaluation time. Zero means
 	// unknown; cache hits and SecurityException-only rewrites preserve this value.
 	ReportCreatedAt    time.Time

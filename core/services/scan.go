@@ -41,6 +41,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/singleflight"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/record"
 )
 
@@ -988,15 +989,29 @@ func (s *ScanService) storeVEX(ctx context.Context, cve, cvep domain.CVEManifest
 // Returns the input cve with suppressed matches restored (so SubmitCVE/StoreVEX
 // receive the same unfiltered data a cache miss would produce, matching every
 // caller's existing use of the mutated cve.Content after this call), the freshly
-// storage-safe filtered copy, and whether the exception set was known-complete.
+// storage-safe filtered copy, and the exception snapshot used for filtering.
 // A partial exception fetch cannot remove suppressions from that filtered copy.
 //
-// When storage is enabled and the filtered result's suppressions actually changed,
-// persist the updated manifest subject to the removal-safety rule below.
+// Persist changed suppressions and confirmation of a partial lookup when
+// storage is enabled, subject to the removal-safety rule below.
 // Image-only scans refresh the summary even if another workload already
 // populated the image cache. ScanCP publishes the summary and VEX itself
 // once the relevancy result is known.
 func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEManifest, imageSlug string, publishImageResult bool) (restoredCve, filteredCve domain.CVEManifest, exceptions exceptionSnapshot, err error) {
+	restoredCve, filteredCve, exceptions, err = s.reconcileCachedCVEOnce(ctx, cve, imageSlug, publishImageResult)
+	if !apierrors.IsConflict(err) || cve.CachedResourceVersion == "" {
+		return restoredCve, filteredCve, exceptions, err
+	}
+	// Re-evaluate once if a concurrent scan replaced the cached report.
+	// A version miss or a second conflict must go through a later scan.
+	latest, readErr := s.cveRepository.GetCVE(ctx, cve.Name, cve.SBOMCreatorVersion, cve.CVEScannerVersion, cve.CVEDBVersion)
+	if readErr != nil || latest.Content == nil || latest.CachedResourceVersion == cve.CachedResourceVersion {
+		return restoredCve, filteredCve, exceptions, errors.Join(err, readErr)
+	}
+	return s.reconcileCachedCVEOnce(ctx, latest, imageSlug, publishImageResult)
+}
+
+func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVEManifest, imageSlug string, publishImageResult bool) (restoredCve, filteredCve domain.CVEManifest, exceptions exceptionSnapshot, err error) {
 	cachedCve := cve
 	prevIgnored := v1.IgnoredMatchKeys(cve.Content)
 	cve.Content = v1.RestoreSuppressedMatches(cve.Content)
@@ -1006,10 +1021,10 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 	if s.storage {
 		curIgnored := v1.IgnoredMatchKeys(filteredCve.Content)
 		preserveRelevancy := maps.Equal(prevIgnored, curIgnored)
-		refreshFromCache := false
+		previouslyIncomplete := cachedCve.Annotations[incompleteExceptions] == "true"
 		// A successful retry may confirm the very same suppressions as the
 		// partial lookup. Persist that confirmation even when the set is unchanged.
-		confirmed := exceptions.complete && cachedCve.Annotations[incompleteExceptions] == "true"
+		confirmed := exceptions.complete && previouslyIncomplete
 		if !preserveRelevancy || confirmed {
 			// Persist additions freely, but never persist removals when the
 			// exception set is incomplete: a transient SecurityException CRD
@@ -1047,7 +1062,6 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 				// Summaries must describe the suppressions we retained in storage,
 				// including ScanCP's later summary with freshly computed relevancy.
 				filteredCve = cachedCve
-				refreshFromCache = cachedCve.Annotations[incompleteExceptions] != "true"
 				preserveRelevancy = true
 			}
 		}
@@ -1055,6 +1069,10 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 		// existing summary. A cache hit must keep that protection on retry.
 		// Only a refresh from unchanged, previously complete suppressions can
 		// repair references without publishing a partially filtered result.
+		refreshFromCache := publishImageResult && preserveRelevancy && !previouslyIncomplete
+		if !exceptions.complete && refreshFromCache {
+			filteredCve = cachedCve
+		}
 		filteredCve.CreateOnly = !exceptions.complete && !refreshFromCache
 		if publishImageResult {
 			err = s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy, exceptions)
