@@ -1268,7 +1268,14 @@ func enrichSummaryManifestObjectLabels(ctx context.Context, labels map[string]st
 		}
 
 		enrichedLabels[helpersv1.RelatedKindMetadataKey] = strings.ToLower(workloadKind)
-		enrichedLabels[helpersv1.RelatedNameMetadataKey] = wlid.GetNameFromWlid(workload.Wlid)
+		// Names can be longer than a label value may be, and storage rejects the whole object
+		// over one invalid label. The wlid annotation still carries the full name.
+		if name := wlid.GetNameFromWlid(workload.Wlid); len(validation.IsValidLabelValue(name)) == 0 {
+			enrichedLabels[helpersv1.RelatedNameMetadataKey] = name
+		} else {
+			// The copied labels can already have one, which would name another workload.
+			delete(enrichedLabels, helpersv1.RelatedNameMetadataKey)
+		}
 		enrichedLabels[helpersv1.RelatedNamespaceMetadataKey] = wlid.GetNamespaceFromWlid(workload.Wlid)
 	}
 	if workload.ContainerName != "" {
@@ -1360,6 +1367,14 @@ func GetCVESummaryK8sResourceNameWithCVEName(ctx context.Context, cveName string
 	}
 
 	rawName := fmt.Sprintf(vulnSummaryContNameFormat, kind, name, contName)
+	// Pod "a-b" with container "c" and pod "a" with container "b-c" get the same name here. It has
+	// to stay for the summaries already stored under it. A workload whose name does not fit a label
+	// never had one stored, so it gets a name of its own: the "/", which no Kubernetes name contains,
+	// makes sanitizeResourceName append a hash, and the "." after the kind, where the names above
+	// have a "-", keeps it apart from a container that is called like that hash.
+	if kind != "" && len(validation.IsValidLabelValue(name)) > 0 {
+		rawName = kind + "." + name + "/" + contName
+	}
 	res := sanitizeResourceName(rawName)
 	if res == "" {
 		return "", fmt.Errorf("unable to generate valid Kubernetes resource name")
@@ -1437,11 +1452,20 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 				}
 			}
 			existing.Annotations = mergeMaps(existing.Annotations, manifest.Annotations)
-			existing.Labels = mergeMaps(existing.Labels, manifest.Labels)
+			existing.Labels = mergeSummaryLabels(existing.Labels, manifest.Labels)
 			existing.Spec = manifest.Spec
 			return true
 		},
 		helpers.String("relevant", strconv.FormatBool(withRelevancy)))
+}
+
+// mergeSummaryLabels is mergeMaps for the labels of a summary. The labels of a workload leave its
+// name out when it does not fit a label, and a stored one must not survive that.
+func mergeSummaryLabels(existing, incoming map[string]string) map[string]string {
+	if incoming[helpersv1.RelatedKindMetadataKey] != "" {
+		delete(existing, helpersv1.RelatedNameMetadataKey)
+	}
+	return mergeMaps(existing, incoming)
 }
 
 // summaryHasVulnerabilityData reports whether a summary already holds real scan results
@@ -1498,7 +1522,7 @@ func (a *APIServerStore) StoreCVESummaryStub(ctx context.Context, status string)
 			}
 			// refresh annotations/labels only, keep any existing Spec
 			existing.Annotations = mergeMaps(existing.Annotations, manifest.Annotations)
-			existing.Labels = mergeMaps(existing.Labels, manifest.Labels)
+			existing.Labels = mergeSummaryLabels(existing.Labels, manifest.Labels)
 			return true
 		},
 		helpers.String("status", status))

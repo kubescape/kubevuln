@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,8 +27,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/dynamic"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -1757,6 +1762,132 @@ func TestAPIServerStore_StoreCVESummary_EmptyWlid(t *testing.T) {
 	assert.NotContains(t, got.Labels, helpersv1.ApiGroupMetadataKey)
 }
 
+// A workload name can be 253 characters long, a label value only 63, and storage rejects the
+// whole summary over an invalid label. The fake clientset does not validate, so the labels go
+// through the check the API server runs.
+func TestAPIServerStore_StoreCVESummary_LongWorkloadName(t *testing.T) {
+	a := NewFakeAPIServerStorage("kubescape")
+	workload := domain.ScanCommand{
+		Wlid:          "wlid://cluster-c/namespace-kube-system/pod-kube-controller-manager-ip-192-168-100-100.us-west-2.compute.internal",
+		ContainerName: "kube-controller-manager",
+	}
+	ctx := context.WithValue(context.Background(), domain.WorkloadKey{}, workload)
+	ctx = context.WithValue(ctx, domain.TimestampKey{}, int64(1734957372))
+
+	require.NoError(t, a.StoreCVESummary(ctx, domain.CVEManifest{Name: name}, domain.CVEManifest{}, false))
+
+	got, err := a.GetCVESummary(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Empty(t, metav1validation.ValidateLabels(got.Labels, field.NewPath("metadata", "labels")))
+	assert.NotContains(t, got.Labels, helpersv1.RelatedNameMetadataKey, "a shortened name would be another workload's")
+	assert.Equal(t, "pod", got.Labels[helpersv1.RelatedKindMetadataKey])
+	assert.Equal(t, workload.Wlid, got.Annotations[helpersv1.WlidMetadataKey])
+}
+
+// Pod x with container a-b and pod x-a with container b both join to pod-<x>-a-b. The second one
+// has a name that is too long for a label, and must not overwrite the summary of the first.
+func TestAPIServerStore_CVESummary_LongWorkloadNameKeepsOwnIdentity(t *testing.T) {
+	a := NewFakeAPIServerStorage("kubescape")
+	x := strings.Repeat("a", 62)
+	workloads := []domain.ScanCommand{
+		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x, ContainerName: "a-b"},
+		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x + "-a", ContainerName: "b"},
+		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x + "-a-b", ContainerName: "c"},
+		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x + "-a", ContainerName: "b-c"},
+		// a container called like the hash of the second one
+		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x, ContainerName: "a-b-61d533ad9f23e34d"},
+	}
+	critical := v1beta1.Match{Vulnerability: v1beta1.Vulnerability{VulnerabilityMetadata: v1beta1.VulnerabilityMetadata{Severity: domain.CriticalSeverity}}}
+	names := map[string]bool{}
+
+	for round, timestamp := range []int64{1734957372, 1734957373} {
+		findings := func(i int) int { return 1 + i + round*len(workloads) }
+		ctxs := make([]context.Context, len(workloads))
+		for i, workload := range workloads {
+			ctx := context.WithValue(context.Background(), domain.WorkloadKey{}, workload)
+			ctxs[i] = context.WithValue(ctx, domain.TimestampKey{}, timestamp)
+			require.NoError(t, a.StoreCVESummaryStub(ctxs[i], helpersv1.Incomplete))
+			cve := domain.CVEManifest{Name: fmt.Sprintf("image-%d", i), Content: &v1beta1.GrypeDocument{Matches: slices.Repeat([]v1beta1.Match{critical}, findings(i))}}
+			require.NoError(t, a.StoreCVESummary(ctxs[i], cve, domain.CVEManifest{}, false))
+		}
+		for i, workload := range workloads {
+			got, err := a.GetCVESummary(ctxs[i])
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, workload.Wlid, got.Annotations[helpersv1.WlidMetadataKey])
+			assert.Equal(t, workload.ContainerName, got.Annotations[helpersv1.ContainerNameMetadataKey])
+			assert.Equal(t, strconv.FormatInt(timestamp, 10), got.Annotations[timestampMetadataKey])
+			assert.Equal(t, fmt.Sprintf("image-%d", i), got.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name)
+			assert.Equal(t, int64(findings(i)), got.Spec.Severities.Critical.All)
+			assert.Empty(t, validation.IsDNS1123Subdomain(got.Name))
+			assert.Empty(t, metav1validation.ValidateLabels(got.Labels, field.NewPath("metadata", "labels")))
+			names[got.Name] = true
+		}
+	}
+	assert.Len(t, names, len(workloads))
+	assert.Contains(t, names, "pod-"+x+"-a-b", "a summary that could be stored before must keep its name")
+}
+
+// Labels are copied from the scanned manifest and merged into the stored summary, so either can
+// bring in the name of another workload.
+func TestAPIServerStore_CVESummary_InheritedWorkloadNameLabel(t *testing.T) {
+	const longWlid = "wlid://cluster-c/namespace-n/pod-kube-controller-manager-ip-192-168-100-100.us-west-2.compute.internal"
+	inherited := map[string]string{helpersv1.RelatedNameMetadataKey: "other"}
+	store := func(a *APIServerStore, ctx context.Context) error {
+		return a.StoreCVESummary(ctx, domain.CVEManifest{Name: name}, domain.CVEManifest{}, false)
+	}
+	storeInherited := func(a *APIServerStore, ctx context.Context) error {
+		return a.StoreCVESummary(ctx, domain.CVEManifest{Name: name, Labels: inherited}, domain.CVEManifest{}, false)
+	}
+	storeStub := func(a *APIServerStore, ctx context.Context) error {
+		return a.StoreCVESummaryStub(ctx, helpersv1.Incomplete)
+	}
+	tests := []struct {
+		name   string
+		wlid   string
+		stored bool
+		store  func(*APIServerStore, context.Context) error
+		want   string
+	}{
+		{name: "long name, create", wlid: longWlid, store: storeInherited},
+		{name: "long name, update", wlid: longWlid, stored: true, store: store},
+		{name: "long name, stub update", wlid: longWlid, stored: true, store: storeStub},
+		{name: "short name, create", wlid: "wlid://cluster-c/namespace-n/pod-web", store: storeInherited, want: "web"},
+		{name: "short name, update", wlid: "wlid://cluster-c/namespace-n/pod-web", stored: true, store: store, want: "web"},
+		{name: "short name, stub update", wlid: "wlid://cluster-c/namespace-n/pod-web", stored: true, store: storeStub, want: "web"},
+		{name: "no workload, create", store: storeInherited, want: "other"},
+		{name: "no workload, update", stored: true, store: store, want: "other"},
+		{name: "no workload, stub update", stored: true, store: storeStub, want: "other"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := NewFakeAPIServerStorage("kubescape")
+			ctx := context.WithValue(context.Background(), domain.WorkloadKey{}, domain.ScanCommand{Wlid: tt.wlid, ImageSlug: "slug", ContainerName: "app"})
+			ctx = context.WithValue(ctx, domain.TimestampKey{}, int64(1734957372))
+			if tt.stored {
+				require.NoError(t, storeStub(a, ctx))
+				summary, err := a.GetCVESummary(ctx)
+				require.NoError(t, err)
+				summary.Labels[helpersv1.RelatedNameMetadataKey] = "other"
+				_, err = a.StorageClient.VulnerabilityManifestSummaries(summary.Namespace).Update(ctx, summary, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, tt.store(a, ctx))
+
+			got, err := a.GetCVESummary(ctx)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Empty(t, metav1validation.ValidateLabels(got.Labels, field.NewPath("metadata", "labels")))
+			label, ok := got.Labels[helpersv1.RelatedNameMetadataKey]
+			assert.Equal(t, tt.want != "", ok)
+			assert.Equal(t, tt.want, label)
+			assert.Equal(t, map[string]string{helpersv1.RelatedNameMetadataKey: "other"}, inherited, "the caller's labels must be untouched")
+		})
+	}
+}
+
 func TestAPIServerStore_GetCVESummary_EmptyWlid_RetrievalRoundTrip(t *testing.T) {
 	a := NewFakeAPIServerStorage("kubescape")
 	workload := domain.ScanCommand{
@@ -1953,6 +2084,42 @@ func TestAPIServerStore_getCVESummaryK8sResourceName(t *testing.T) {
 			cveName: "---",
 			expRes:  "valid-slug",
 		},
+		{
+			workload: domain.ScanCommand{
+				Wlid:          "wlid://cluster-aaa/namespace-default/pod-" + strings.Repeat("a", 63),
+				ContainerName: "app",
+			},
+			expRes: "pod-" + strings.Repeat("a", 63) + "-app",
+		},
+		// from here on the name is too long for a label
+		{
+			workload: domain.ScanCommand{
+				Wlid:          "wlid://cluster-aaa/namespace-default/pod-" + strings.Repeat("a", 62) + "-a",
+				ContainerName: "b",
+			},
+			expRes: "pod." + strings.Repeat("a", 62) + "-a-b-61d533ad9f23e34d",
+		},
+		{
+			workload: domain.ScanCommand{
+				Wlid: "wlid://cluster-aaa/namespace-host/host-ip-192-168-100-100." + strings.Repeat("a", 60) + ".internal",
+			},
+			expRes: sanitizeResourceName("host.ip-192-168-100-100." + strings.Repeat("a", 60) + ".internal/"),
+		},
+		{
+			workload: domain.ScanCommand{
+				Wlid:          "wlid://cluster-aaa/namespace-default/pod-" + strings.Repeat("a", 253),
+				ContainerName: "app",
+			},
+			expRes: sanitizeResourceName("pod." + strings.Repeat("a", 253) + "/app"),
+		},
+		{
+			// no kind, so no name label that could have kept it from being stored
+			workload: domain.ScanCommand{
+				Wlid:          "wlid://cluster-aaa/namespace-default/-" + strings.Repeat("a", 64),
+				ContainerName: "app",
+			},
+			expRes: sanitizeResourceName("-" + strings.Repeat("a", 64) + "-app"),
+		},
 	}
 
 	testsErrorCases := []struct {
@@ -1978,6 +2145,7 @@ func TestAPIServerStore_getCVESummaryK8sResourceName(t *testing.T) {
 		name, err := GetCVESummaryK8sResourceNameWithCVEName(ctx, tests[i].cveName)
 		assert.Equal(t, err, nil)
 		assert.Equal(t, tests[i].expRes, name)
+		assert.Empty(t, validation.IsDNS1123Subdomain(name))
 	}
 
 	for i := range testsErrorCases {
