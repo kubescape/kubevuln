@@ -6,8 +6,13 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1135,4 +1140,34 @@ func (r *trackCloseReader) Close() error {
 		return r.closeFn()
 	}
 	return nil
+}
+
+// Tests of a method no scan calls say nothing about how a scan matches exceptions.
+func TestCVEExceptionIndex_HasNoTestOnlyMethods(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	require.NoError(t, err)
+	var methods []string
+	used := map[string]bool{}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		require.NoError(t, err)
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncDecl:
+				if n.Recv != nil && types.ExprString(n.Recv.List[0].Type) == "*cveExceptionIndex" {
+					methods = append(methods, n.Name.Name)
+				}
+			case *ast.SelectorExpr:
+				used[n.Sel.Name] = true
+			}
+			return true
+		})
+	}
+	require.NotEmpty(t, methods)
+	for _, method := range methods {
+		assert.True(t, used[method], "cveExceptionIndex.%s is only called by tests", method)
+	}
 }
