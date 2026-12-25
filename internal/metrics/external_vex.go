@@ -22,8 +22,8 @@ const (
 	// ExternalVEXScanNoDocuments means every configured source failed, so the SBOM was
 	// evaluated without external VEX.
 	ExternalVEXScanNoDocuments = "no_documents"
-	// ExternalVEXScanApplyFailed means Grype could not apply the ingested documents, so the
-	// SBOM was evaluated again without external VEX.
+	// ExternalVEXScanApplyFailed means Grype could not apply the ingested documents to the SBOM,
+	// or to the other SBOM of the same container, so the SBOM was evaluated without external VEX.
 	ExternalVEXScanApplyFailed = "apply_failed"
 	// ExternalVEXScanUnsupported means the configured CVE scanner cannot apply VEX
 	// documents, so the SBOM was evaluated without external VEX.

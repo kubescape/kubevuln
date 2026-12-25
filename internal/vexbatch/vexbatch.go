@@ -73,10 +73,17 @@ func Apply(
 	matches *match.Matches,
 	ignoredMatches []match.IgnoredMatch,
 	ignoreRules []match.IgnoreRule,
-) (*match.Matches, []match.IgnoredMatch, error) {
+) (_ *match.Matches, _ []match.IgnoredMatch, err error) {
 	if len(documents) == 0 {
 		return matches, ignoredMatches, nil
 	}
+
+	// Grype dereferences CSAF fields that the specification makes optional.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("applying VEX documents panicked: %v", recovered)
+		}
+	}()
 
 	groups, order, err := normalizeDocuments(documents)
 	if err != nil {

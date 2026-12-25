@@ -160,29 +160,30 @@ func (s *ScanService) ingestExternalVEX(ctx context.Context) *vexsource.Batch {
 
 // scanSBOMWithVEX applies an existing VEX snapshot. Related SBOM evaluations reuse the
 // same documents so their vulnerability results cannot diverge by feed state.
-// While sources are configured, each evaluation records on kubevuln_external_vex_scans_total
-// whether the documents were applied or why the findings were produced without them.
-func (s *ScanService) scanSBOMWithVEX(ctx context.Context, sbom domain.SBOM, documents []vexbatch.Document) (domain.CVEManifest, error) {
+// While sources are configured, the returned outcome tells whether the documents were
+// applied or why the findings were produced without them. It is empty otherwise. The caller
+// records it on kubevuln_external_vex_scans_total, since ScanCP may still discard the result.
+func (s *ScanService) scanSBOMWithVEX(ctx context.Context, sbom domain.SBOM, documents []vexbatch.Document) (cve domain.CVEManifest, outcome string, err error) {
 	if len(documents) == 0 {
 		if s.hasExternalVEXSources() {
-			metrics.RecordExternalVEXScan(ctx, metrics.ExternalVEXScanNoDocuments)
+			outcome = metrics.ExternalVEXScanNoDocuments
 		}
-		return s.cveScanner.ScanSBOM(ctx, sbom)
+		cve, err = s.cveScanner.ScanSBOM(ctx, sbom)
+		return cve, outcome, err
 	}
 	scanner, ok := s.cveScanner.(vexCapableCVEScanner)
 	if !ok {
-		metrics.RecordExternalVEXScan(ctx, metrics.ExternalVEXScanUnsupported)
 		s.reportExternalVEXError(ctx, fmt.Errorf("configured VEX sources cannot be applied: CVE scanner does not support ScanSBOMWithVEX"))
-		return s.cveScanner.ScanSBOM(ctx, sbom)
+		cve, err = s.cveScanner.ScanSBOM(ctx, sbom)
+		return cve, metrics.ExternalVEXScanUnsupported, err
 	}
-	cve, err := scanner.ScanSBOMWithVEX(ctx, sbom, documents)
+	cve, err = scanner.ScanSBOMWithVEX(ctx, sbom, documents)
 	if err != nil {
-		metrics.RecordExternalVEXScan(ctx, metrics.ExternalVEXScanApplyFailed)
 		s.reportExternalVEXError(ctx, fmt.Errorf("applying external VEX documents: %w", err))
-		return s.cveScanner.ScanSBOM(ctx, sbom)
+		cve, err = s.cveScanner.ScanSBOM(ctx, sbom)
+		return cve, metrics.ExternalVEXScanApplyFailed, err
 	}
-	metrics.RecordExternalVEXScan(ctx, metrics.ExternalVEXScanApplied)
-	return cve, nil
+	return cve, metrics.ExternalVEXScanApplied, nil
 }
 
 // scanSBOM owns the VEX batch for a single-SBOM evaluation.
@@ -192,7 +193,9 @@ func (s *ScanService) scanSBOM(ctx context.Context, sbom domain.SBOM) (domain.CV
 		return s.cveScanner.ScanSBOM(ctx, sbom)
 	}
 	defer batch.Cleanup()
-	return s.scanSBOMWithVEX(ctx, sbom, batch.Documents)
+	cve, outcome, err := s.scanSBOMWithVEX(ctx, sbom, batch.Documents)
+	metrics.RecordExternalVEXScan(ctx, outcome)
+	return cve, err
 }
 
 // reportExternalVEXError keeps optional feed failures diagnostic-only. Platform.ReportError
@@ -492,14 +495,37 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 			}
 		}
 
+		// generate SBOM' from SBOM and relevant files
+		sbomp := domain.SBOM{}
+		var sbompErr error
+		if s.storage {
+			sbomp, sbompErr = filterSBOM(sbom, scan.InstanceID, scan.Wlid, scan.RelevantFiles, scan.Labels, scan.Completion)
+		}
+
 		var resultErr error
 		var filteredCve domain.CVEManifest
 		var cveExceptionsComplete bool
+		cvep := domain.CVEManifest{}
+		var cvepErr error
+		var vexOutcome, cvepVEXOutcome string
 		// if CVE manifest is not available, create it
 		if cve.Content == nil {
 			domain.UpdateScanPhase(mainCtx, "cve_matching")
 			// scan for CVE
-			cve, err = s.scanSBOMWithVEX(ctx, sbom, vexDocuments)
+			cve, vexOutcome, err = s.scanSBOMWithVEX(ctx, sbom, vexDocuments)
+			if vexOutcome == metrics.ExternalVEXScanApplied && sbomp.Content != nil {
+				// A finding missing from CVE' is published as not loaded, so external VEX has to
+				// apply to both results or to neither, which must be known before CVE is stored.
+				cvep, cvepVEXOutcome, cvepErr = s.scanSBOMWithVEX(ctx, sbomp, vexDocuments)
+				metrics.RecordExternalVEXScan(ctx, cvepVEXOutcome)
+				if cvepErr == nil && cvepVEXOutcome != metrics.ExternalVEXScanApplied {
+					vexOutcome = cvepVEXOutcome
+					cve, err = s.cveScanner.ScanSBOM(ctx, sbom)
+				}
+			}
+			if vexOutcome != "" {
+				metrics.RecordExternalVEXScan(ctx, vexOutcome)
+			}
 			if err != nil {
 				logger.L().Ctx(ctx).Error("scanning SBOM, skipping scan", helpers.Error(err),
 					helpers.String("imageSlug", slug))
@@ -524,15 +550,12 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 		persistenceErr = errors.Join(persistenceErr, resultErr)
 		s.rememberOversizedCVE(slug, dbVersion, resultErr)
 
-		// generate SBOM' from SBOM and relevant files
-		sbomp := domain.SBOM{}
 		if s.storage {
-			sbomp, err = filterSBOM(sbom, scan.InstanceID, scan.Wlid, scan.RelevantFiles, scan.Labels, scan.Completion)
-			if err != nil {
-				logger.L().Ctx(ctx).Error("filtering SBOM, skipping scan", helpers.Error(err),
+			if sbompErr != nil {
+				logger.L().Ctx(ctx).Error("filtering SBOM, skipping scan", helpers.Error(sbompErr),
 					helpers.String("instanceID", scan.InstanceID.GetStringFormatted()))
 				failed++
-				lastFailure = &domain.ScanError{Reason: scanfailure.ReasonUnexpected, Err: fmt.Errorf("filtering SBOM: %w", err)}
+				lastFailure = &domain.ScanError{Reason: scanfailure.ReasonUnexpected, Err: fmt.Errorf("filtering SBOM: %w", sbompErr)}
 				cleanupVEX()
 				continue // we need the SBOM'
 			}
@@ -547,15 +570,20 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 		}
 
 		// with SBOM' we can scan for CVE'
-		cvep := domain.CVEManifest{}
 		if sbomp.Content != nil {
-			// scan for CVE'
-			cvep, err = s.scanSBOMWithVEX(ctx, sbomp, vexDocuments)
-			if err != nil {
-				logger.L().Ctx(ctx).Error("scanning filtered SBOM, skipping scan", helpers.Error(err),
+			// scan for CVE' unless it was scanned along with CVE above; if it was not, CVE is without
+			// external VEX, and so must CVE' be
+			if cvepVEXOutcome == "" {
+				cvep, cvepErr = s.cveScanner.ScanSBOM(ctx, sbomp)
+				if vexOutcome != "" {
+					metrics.RecordExternalVEXScan(ctx, vexOutcome)
+				}
+			}
+			if cvepErr != nil {
+				logger.L().Ctx(ctx).Error("scanning filtered SBOM, skipping scan", helpers.Error(cvepErr),
 					helpers.String("instanceID", scan.InstanceID.GetStringFormatted()))
 				failed++
-				lastFailure = &domain.ScanError{Reason: scanfailure.ReasonCVEMatchingFailed, Err: fmt.Errorf("scanning filtered SBOM: %w", err)}
+				lastFailure = &domain.ScanError{Reason: scanfailure.ReasonCVEMatchingFailed, Err: fmt.Errorf("scanning filtered SBOM: %w", cvepErr)}
 				cleanupVEX()
 				continue // we need the CVE'
 			}

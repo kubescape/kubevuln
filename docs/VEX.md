@@ -370,8 +370,10 @@ stages successful documents for Grype, applies the documents before compiling th
 manifest, and removes the temporary files after processing. If one source fails, successful
 sources in the same batch are still applied and the failed source is reported. If every
 source fails, or Grype cannot apply the supplied documents, kubevuln reports the VEX
-processing error and retries the ordinary scan without external VEX. External VEX failures
-do not turn an otherwise successful vulnerability scan into a scan failure.
+processing error and retries the ordinary scan without external VEX. If that happens for only
+one of a container's two SBOMs, the full one or the one filtered to loaded files, both results
+go without external VEX, since comparing them decides what is reported as loaded. External VEX
+failures do not turn an otherwise successful vulnerability scan into a scan failure.
 
 Feed-enabled scans bypass cached CVE reads so updated feed contents are observed on each
 scan. Stored manifests use a source-configuration-specific scanner version, preventing
