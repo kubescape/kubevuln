@@ -1072,6 +1072,14 @@ func (a *APIServerStore) GetCVESummary(ctx context.Context) (*v1beta1.Vulnerabil
 	if workloadNamespace == "" {
 		workloadNamespace = a.Namespace
 	}
+	workload, _ := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
+	alternate := alternateSummaryName(workload)
+	if alternate != "" {
+		summary, err := a.alternateSummary(ctx, workloadNamespace, workload, alternate, metav1.GetOptions{})
+		if err != nil || summary != nil {
+			return summary, err
+		}
+	}
 	manifest, err := a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace).Get(ctx, name, metav1.GetOptions{})
 	switch {
 	case errors.IsNotFound(err):
@@ -1089,6 +1097,9 @@ func (a *APIServerStore) GetCVESummary(ctx context.Context) (*v1beta1.Vulnerabil
 	logger.L().Debug("got summary CVE manifest from storage",
 		helpers.String("name", name),
 		helpers.String("namespace", workloadNamespace))
+	if alternate != "" && !ownsSummary(workload, manifest) {
+		return nil, nil
+	}
 	return manifest, nil
 }
 
@@ -1439,8 +1450,8 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 			Vulnerabilities: parseVulnerabilitiesComponents(cve, cvep, a.Namespace, withRelevancy),
 		},
 	}
-	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace),
-		"CVE summary manifest", manifest.Name, &manifest, metav1.GetOptions{ResourceVersion: resourceVersionMetadata},
+	return a.writeSummary(ctx, workloadNamespace,
+		"CVE summary manifest", &manifest, metav1.GetOptions{ResourceVersion: resourceVersionMetadata},
 		func(existing *v1beta1.VulnerabilityManifestSummary) bool {
 			storedTimestamp, storedOK := existing.Annotations[timestampMetadataKey]
 			incomingTimestamp, incomingOK := manifest.Annotations[timestampMetadataKey]
@@ -1450,6 +1461,9 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 				if storedErr == nil && incomingErr == nil && incomingTS < storedTS {
 					return false
 				}
+			}
+			if existing.Annotations[helpersv1.StatusMetadataKey] == helpersv1.UnsupportedSchema {
+				delete(existing.Annotations, helpersv1.StatusMetadataKey)
 			}
 			existing.Annotations = mergeMaps(existing.Annotations, manifest.Annotations)
 			existing.Labels = mergeSummaryLabels(existing.Labels, manifest.Labels)
@@ -1513,8 +1527,8 @@ func (a *APIServerStore) StoreCVESummaryStub(ctx context.Context, status string)
 			Labels:      labels,
 		},
 	}
-	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace),
-		"CVE summary stub", manifest.Name, &manifest, metav1.GetOptions{},
+	return a.writeSummary(ctx, workloadNamespace,
+		"CVE summary stub", &manifest, metav1.GetOptions{},
 		func(existing *v1beta1.VulnerabilityManifestSummary) bool {
 			// don't overwrite a real summary with a stub status
 			if summaryHasVulnerabilityData(existing) {

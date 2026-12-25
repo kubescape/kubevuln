@@ -3136,6 +3136,14 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 			assert.Equal(t, int64(1), got.Spec.Severities.High.All)
 			assert.Equal(t, tc.wantRelevant, got.Spec.Severities.High.Relevant)
 			assert.Equal(t, tc.wantRelevant == 1, got.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name == relevant.Name)
+			if tc.name == "other workload" {
+				first, err := repo.GetCVESummary(storedCtx)
+				require.NoError(t, err)
+				require.NotNil(t, first)
+				require.NotEqual(t, got.Name, first.Name)
+				require.Equal(t, relevant.Name, first.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name)
+				require.Equal(t, int64(1), first.Spec.Severities.High.Relevant)
+			}
 		})
 	}
 }
