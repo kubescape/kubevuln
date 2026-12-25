@@ -2964,6 +2964,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			deletedException  bool
 			missingRelevancy  bool
 			outdatedRelevancy bool
+			runtimeSuppressed bool
 			exceptionErr      error
 		}{
 			{name: "upgraded image"},
@@ -2971,6 +2972,8 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			{name: "zero findings", zeroFindings: true},
 			{name: "unchanged exception", suppressed: true},
 			{name: "same image preserves relevancy", sameImage: true},
+			{name: "runtime exception no longer applies", sameImage: true, runtimeSuppressed: true},
+			{name: "degraded lookup retains runtime exception", sameImage: true, runtimeSuppressed: true, suppressed: true, exceptionErr: domain.ErrExceptionsDegraded},
 			{name: "same image missing relevancy", sameImage: true, missingRelevancy: true},
 			{name: "same image outdated relevancy", sameImage: true, outdatedRelevancy: true},
 			{name: "changed exceptions invalidate relevancy", sameImage: true, suppressed: true, deletedException: true},
@@ -3008,6 +3011,13 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				relevant := current
 				relevant.Name = "runtime-findings"
 				relevant.Content = &v1beta1.GrypeDocument{Matches: []v1beta1.Match{high}}
+				if tc.runtimeSuppressed {
+					// Another workload refreshed the image cache. The runtime
+					// report still reflects an older exception for CVE-B.
+					ignored := ignoredMatchForTest("CVE-B")
+					ignored.Match = high
+					relevant.Content = &v1beta1.GrypeDocument{IgnoredMatches: []v1beta1.IgnoredMatch{ignored}}
+				}
 				if tc.outdatedRelevancy {
 					relevant.CVEDBVersion = "old-db"
 				}
@@ -3062,7 +3072,11 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				assert.Equal(t, wantHigh, summary.Spec.Severities.High.All)
 				assert.Equal(t, wantCritical, summary.Spec.Severities.Critical.All)
 				if tc.sameImage && !tc.missingRelevancy && !tc.outdatedRelevancy && !tc.deletedException {
-					assert.Equal(t, int64(1), summary.Spec.Severities.High.Relevant)
+					wantRelevant := int64(1)
+					if tc.runtimeSuppressed && tc.exceptionErr != nil {
+						wantRelevant = 0
+					}
+					assert.Equal(t, wantRelevant, summary.Spec.Severities.High.Relevant)
 					relevantRef := summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj
 					assert.Equal(t, relevant.Name, relevantRef.Name)
 					assert.Equal(t, "custom-storage", relevantRef.Namespace)

@@ -567,7 +567,7 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 		publishImageFallback := func() {
 			if resultErr == nil {
 				preserveRelevancy := cachedContent != nil && maps.Equal(v1.IgnoredMatchKeys(cachedContent), v1.IgnoredMatchKeys(filteredCve.Content))
-				persistenceErr = errors.Join(persistenceErr, s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy))
+				persistenceErr = errors.Join(persistenceErr, s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy, exceptions))
 			}
 		}
 
@@ -1057,7 +1057,7 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 		// repair references without publishing a partially filtered result.
 		filteredCve.CreateOnly = !exceptions.complete && !refreshFromCache
 		if publishImageResult {
-			err = s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy)
+			err = s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy, exceptions)
 		}
 	}
 
@@ -1066,7 +1066,7 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 
 // refreshCachedCVESummary updates the workload's reference and counts without
 // discarding valid runtime findings from an earlier scan of the same image.
-func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CVEManifest, preserveRelevancy bool) error {
+func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CVEManifest, preserveRelevancy bool, exceptions exceptionSnapshot) error {
 	var cvep domain.CVEManifest
 	if preserveRelevancy {
 		summary, err := s.cveRepository.GetCVESummary(ctx)
@@ -1084,6 +1084,14 @@ func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CV
 				}
 			}
 		}
+	}
+	// The image cache is shared. Its exception set may already be current
+	// while this workload's runtime findings still reflect an older one.
+	// Recompute the counts from the same snapshot without rewriting the
+	// runtime report owned by ScanCP or dropping any partial suppressions.
+	if cvep.Content != nil && exceptions.complete {
+		cvep.Content = v1.RestoreSuppressedMatches(cvep.Content)
+		cvep = s.filterManifest(ctx, cvep, exceptions.policies)
 	}
 	if err := s.cveRepository.StoreCVESummary(ctx, cve, cvep, cvep.Content != nil); err != nil {
 		return fmt.Errorf("storing cached CVE summary for %q: %w", cve.Name, err)
