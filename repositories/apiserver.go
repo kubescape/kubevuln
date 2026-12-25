@@ -1135,6 +1135,14 @@ func (a *APIServerStore) StoreCVE(ctx context.Context, cve domain.CVEManifest, w
 	if cve.Content != nil {
 		manifest.Spec.Payload = *cve.Content
 	}
+	if cve.CreateOnly {
+		// Create atomically so a concurrent successful scan cannot be overwritten.
+		_, err := a.StorageClient.VulnerabilityManifests(a.Namespace).Create(ctx, &manifest, metav1.CreateOptions{})
+		if errors.IsAlreadyExists(err) {
+			return fmt.Errorf("preserving %q after incomplete exception lookup: %w", manifest.Name, domain.ErrExceptionsDegraded)
+		}
+		return err
+	}
 	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifests(a.Namespace),
 		"CVE manifest", cve.Name, &manifest, metav1.GetOptions{ResourceVersion: resourceVersionMetadata},
 		func(existing *v1beta1.VulnerabilityManifest) bool {
@@ -1439,9 +1447,21 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 			Vulnerabilities: parseVulnerabilitiesComponents(cve, cvep, a.Namespace, withRelevancy),
 		},
 	}
-	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace),
-		"CVE summary manifest", manifest.Name, &manifest, metav1.GetOptions{ResourceVersion: resourceVersionMetadata},
+	protect := cve.CreateOnly || cvep.CreateOnly
+	opts := metav1.GetOptions{ResourceVersion: resourceVersionMetadata}
+	if protect {
+		// Distinguish a status-only stub from a report, including a report
+		// with zero findings. Check the full object again on every conflict.
+		opts = metav1.GetOptions{}
+	}
+	var preserved bool
+	err = createOrUpdate(ctx, a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace),
+		"CVE summary manifest", manifest.Name, &manifest, opts,
 		func(existing *v1beta1.VulnerabilityManifestSummary) bool {
+			if protect && summaryHasVulnerabilityData(existing) {
+				preserved = true
+				return false
+			}
 			storedTimestamp, storedOK := existing.Annotations[timestampMetadataKey]
 			incomingTimestamp, incomingOK := manifest.Annotations[timestampMetadataKey]
 			if storedOK && incomingOK {
@@ -1451,12 +1471,19 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 					return false
 				}
 			}
+			if existing.Annotations[helpersv1.StatusMetadataKey] == helpersv1.UnsupportedSchema {
+				delete(existing.Annotations, helpersv1.StatusMetadataKey)
+			}
 			existing.Annotations = mergeMaps(existing.Annotations, manifest.Annotations)
 			existing.Labels = mergeSummaryLabels(existing.Labels, manifest.Labels)
 			existing.Spec = manifest.Spec
 			return true
 		},
 		helpers.String("relevant", strconv.FormatBool(withRelevancy)))
+	if preserved {
+		return fmt.Errorf("preserving %q after incomplete exception lookup: %w", manifest.Name, domain.ErrExceptionsDegraded)
+	}
+	return err
 }
 
 // mergeSummaryLabels is mergeMaps for the labels of a summary. The labels of a workload leave its

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -505,6 +506,7 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 		var resultErr error
 		var filteredCve domain.CVEManifest
 		var cveExceptionsComplete bool
+		cachedContent := cve.Content
 		cvep := domain.CVEManifest{}
 		var cvepErr error
 		var vexOutcome, cvepVEXOutcome string
@@ -541,7 +543,12 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 			filteredCve, cveExceptionsComplete = s.applyExceptionsToManifest(ctx, cve)
 
 			if s.storage {
-				resultErr = s.storeCVEAndSummary(ctx, filteredCve, domain.CVEManifest{}, false)
+				filteredCve.CreateOnly = !cveExceptionsComplete
+				// A workload has one summary for both manifests. Publish it
+				// only after the relevant result is ready, so a create-only
+				// write cannot collide with our own partial summary.
+				filteredCve.CVEScannerVersion = s.cveCacheVersion()
+				resultErr = s.storeCVEManifest(ctx, filteredCve, false)
 			}
 		} else {
 			// Publish VEX after computing the relevancy result below.
@@ -550,8 +557,18 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 		persistenceErr = errors.Join(persistenceErr, resultErr)
 		s.rememberOversizedCVE(slug, dbVersion, resultErr)
 
+		// Publish one combined summary on success. If relevancy fails, keep
+		// the full image result discoverable without losing valid runtime data.
+		publishImageFallback := func() {
+			if resultErr == nil {
+				preserveRelevancy := cachedContent != nil && maps.Equal(v1.IgnoredMatchKeys(cachedContent), v1.IgnoredMatchKeys(filteredCve.Content))
+				persistenceErr = errors.Join(persistenceErr, s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy))
+			}
+		}
+
 		if s.storage {
 			if sbompErr != nil {
+				publishImageFallback()
 				logger.L().Ctx(ctx).Error("filtering SBOM, skipping scan", helpers.Error(sbompErr),
 					helpers.String("instanceID", scan.InstanceID.GetStringFormatted()))
 				failed++
@@ -580,6 +597,7 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 				}
 			}
 			if cvepErr != nil {
+				publishImageFallback()
 				logger.L().Ctx(ctx).Error("scanning filtered SBOM, skipping scan", helpers.Error(cvepErr),
 					helpers.String("instanceID", scan.InstanceID.GetStringFormatted()))
 				failed++
@@ -593,7 +611,14 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 
 			if s.storage && resultErr == nil {
 				filteredCvep.Wlid = scan.Wlid
-				resultErr = s.storeCVEAndSummary(ctx, filteredCve, filteredCvep, true)
+				filteredCvep.CreateOnly = !cveExceptionsComplete || !cvepExceptionsComplete
+				filteredCvep.CVEScannerVersion = s.cveCacheVersion()
+				if err := s.storeCVEManifest(ctx, filteredCvep, true); err != nil {
+					publishImageFallback()
+					resultErr = err
+				} else {
+					resultErr = s.storeCVESummary(ctx, filteredCve, filteredCvep, true)
+				}
 				persistenceErr = errors.Join(persistenceErr, resultErr)
 				// no rememberOversizedCVE here: this manifest is the per-instance filtered one,
 				// so a 413 says nothing about the image-wide full manifest. Marking the image
@@ -866,7 +891,14 @@ func (s *ScanService) storeFilteredCVE(ctx context.Context, cve domain.CVEManife
 	if !s.storage {
 		return nil
 	}
-	if err := s.storeCVEAndSummary(ctx, filteredCve, domain.CVEManifest{}, false); err != nil {
+	// A cache miss can mean a version change. The previous report may
+	// contain active suppressions that a partial lookup did not return.
+	filteredCve.CreateOnly = !exceptionsComplete
+	filteredCve.CVEScannerVersion = s.cveCacheVersion()
+	if err := s.storeCVEManifest(ctx, filteredCve, false); err != nil {
+		return err
+	}
+	if err := s.storeCVESummary(ctx, filteredCve, domain.CVEManifest{}, false); err != nil {
 		return err
 	}
 	if exceptionsComplete {
@@ -875,25 +907,38 @@ func (s *ScanService) storeFilteredCVE(ctx context.Context, cve domain.CVEManife
 	return nil
 }
 
-// storeCVEAndSummary publishes a summary only after its referenced manifest is saved.
-// With relevancy, the full image manifest has already been saved by the caller.
-func (s *ScanService) storeCVEAndSummary(ctx context.Context, cve, cvep domain.CVEManifest, withRelevancy bool) error {
-	domain.UpdateScanPhase(ctx, "result_storage")
-	cve.CVEScannerVersion = s.cveCacheVersion()
-	cvep.CVEScannerVersion = s.cveCacheVersion()
-	manifest := cve
-	if withRelevancy {
-		manifest = cvep
+// Publish a summary only after its referenced manifests are saved.
+func (s *ScanService) storeCVESummary(ctx context.Context, cve, cvep domain.CVEManifest, withRelevancy bool) error {
+	if err := s.cveRepository.StoreCVESummary(ctx, cve, cvep, withRelevancy); err != nil {
+		return fmt.Errorf("storing CVE summary for %q: %w", cve.Name, err)
 	}
+	return nil
+}
+
+// A cache hit can refer to a new image manifest whose summary was
+// protected on a previous pass. Keep that distinction across retries.
+const incompleteExceptions = "kubescape.io/incomplete-exceptions"
+
+func markExceptionLookup(cve domain.CVEManifest, incomplete bool) domain.CVEManifest {
+	if !incomplete && cve.Annotations[incompleteExceptions] == "" {
+		return cve
+	}
+	annotations := make(map[string]string, len(cve.Annotations)+1)
+	maps.Copy(annotations, cve.Annotations)
+	annotations[incompleteExceptions] = strconv.FormatBool(incomplete)
+	cve.Annotations = annotations
+	return cve
+}
+
+func (s *ScanService) storeCVEManifest(ctx context.Context, manifest domain.CVEManifest, withRelevancy bool) error {
+	domain.UpdateScanPhase(ctx, "result_storage")
+	manifest = markExceptionLookup(manifest, manifest.CreateOnly)
 	if err := s.cveRepository.StoreCVE(ctx, manifest, withRelevancy); err != nil {
 		err = fmt.Errorf("storing CVE %q: %w", manifest.Name, err)
 		if !withRelevancy {
 			return &manifestStoreError{err: err}
 		}
 		return err
-	}
-	if err := s.cveRepository.StoreCVESummary(ctx, cve, cvep, withRelevancy); err != nil {
-		return fmt.Errorf("storing CVE summary for %q: %w", cve.Name, err)
 	}
 	return nil
 }
@@ -943,13 +988,11 @@ func (s *ScanService) storeVEX(ctx context.Context, cve, cvep domain.CVEManifest
 // A partial exception fetch cannot remove suppressions from that filtered copy.
 //
 // When storage is enabled and the filtered result's suppressions actually changed,
-// persists the updated manifest and, if publishVEX is true, republishes its VEX
-// document — subject to the removal-safety rule below. publishVEX lets ScanCP opt
-// out: it republishes VEX later itself, once relevancy-filtered results are also
-// available, using the exceptionsComplete this call returns.
-// The workload summary is refreshed even when the image manifest is unchanged:
-// another workload may have populated the image cache before this workload upgraded.
-func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEManifest, imageSlug string, publishVEX bool) (restoredCve, filteredCve domain.CVEManifest, exceptionsComplete bool, err error) {
+// persist the updated manifest subject to the removal-safety rule below.
+// Image-only scans refresh the summary even if another workload already
+// populated the image cache. ScanCP publishes the summary and VEX itself
+// once the relevancy result is known.
+func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEManifest, imageSlug string, publishImageResult bool) (restoredCve, filteredCve domain.CVEManifest, exceptionsComplete bool, err error) {
 	cachedCve := cve
 	prevIgnored := v1.IgnoredMatchKeys(cve.Content)
 	cve.Content = v1.RestoreSuppressedMatches(cve.Content)
@@ -958,6 +1001,7 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 	if s.storage {
 		curIgnored := v1.IgnoredMatchKeys(filteredCve.Content)
 		preserveRelevancy := maps.Equal(prevIgnored, curIgnored)
+		refreshFromCache := false
 		if !preserveRelevancy {
 			// Persist additions freely, but never persist removals when the
 			// exception set is incomplete: a transient SecurityException CRD
@@ -971,7 +1015,7 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 				}
 			}
 			if exceptionsComplete || !hasRemovals {
-				if err := s.cveRepository.StoreCVE(ctx, filteredCve, false); err != nil {
+				if err := s.cveRepository.StoreCVE(ctx, markExceptionLookup(filteredCve, !exceptionsComplete), false); err != nil {
 					// not tagged as manifestStoreError: the image's manifest is already stored,
 					// only stale. Marking it would skip the image on every later pass and a
 					// removed exception would never reach the stored manifest.
@@ -988,17 +1032,25 @@ func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEMani
 				// from a partial set understates that. Leaving the previous document in
 				// place, written when the set was complete, beats replacing it with a
 				// weaker claim, so the two can briefly disagree until a complete scan.
-				if publishVEX && exceptionsComplete {
+				if publishImageResult && exceptionsComplete {
 					s.storeVEX(ctx, filteredCve, filteredCve, false, imageSlug)
 				}
 			} else {
 				// Summaries must describe the suppressions we retained in storage,
 				// including ScanCP's later summary with freshly computed relevancy.
 				filteredCve = cachedCve
+				refreshFromCache = cachedCve.Annotations[incompleteExceptions] != "true"
 				preserveRelevancy = true
 			}
 		}
-		err = s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy)
+		// A previous pass may have saved this image but protected an
+		// existing summary. A cache hit must keep that protection on retry.
+		// Only a refresh from unchanged, previously complete suppressions can
+		// repair references without publishing a partially filtered result.
+		filteredCve.CreateOnly = !exceptionsComplete && !refreshFromCache
+		if publishImageResult {
+			err = s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy)
+		}
 	}
 
 	return cve, filteredCve, exceptionsComplete, err
