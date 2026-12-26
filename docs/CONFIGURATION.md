@@ -445,8 +445,10 @@ The check assumes the recorded size is accurate and cannot detect offsetting
 changes to files or metadata.
 
 Syft can resolve a link and its target to the same path. The target counts
-only toward the APK that owns the regular file. A link-only package can use
-Alpine's one-byte placeholder when the target has a verified owner.
+only toward the APK that owns the regular file, even through a chain of
+directory links. Alpine's one-byte placeholder is accepted for verified empty
+files and for links whose targets have verified owners. A missing file list
+alone cannot explain the placeholder.
 Older APKs can report disk usage in blocks instead of file sizes. The
 original filesystem allocation cannot be verified from image file sizes.
 

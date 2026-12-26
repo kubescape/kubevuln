@@ -236,10 +236,10 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 	}
 
 	for name, tc := range map[string]struct {
-		files        map[string][]byte
-		link, target string
-		on           []string
-		adaptive     []string
+		files    map[string][]byte
+		links    map[string]string
+		on       []string
+		adaptive []string
 	}{
 		"a binary no APK owns is matched by CPE": {
 			files: map[string][]byte{
@@ -258,26 +258,47 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 				"usr/bin/tool":         []byte("tool"),
 				"usr/local/bin/node":   node,
 			},
-			link: "bin", target: "/usr/bin",
+			links:    map[string]string{"bin": "/usr/bin"},
+			on:       found,
+			adaptive: found,
+		},
+		"a regular file reached through two linked directories still counts": {
+			files: map[string][]byte{
+				"etc/os-release":       []byte("ID=alpine\nNAME=Alpine Linux\nVERSION_ID=3.23.0\n"),
+				"lib/apk/db/installed": []byte("P:tool\nV:1-r0\nA:x86_64\nI:4\nF:bin\nR:tool\n\n"),
+				"opt/bin/tool":         []byte("tool"),
+				"usr/local/bin/node":   node,
+			},
+			links:    map[string]string{"bin": "/usr/bin", "usr/bin": "/opt/bin"},
+			on:       found,
+			adaptive: found,
+		},
+		"abuild records one byte for an empty regular file": {
+			files: map[string][]byte{
+				"etc/os-release":       []byte("ID=alpine\nNAME=Alpine Linux\nVERSION_ID=3.23.0\n"),
+				"lib/apk/db/installed": []byte("P:marker\nV:1-r0\nA:x86_64\nI:1\nF:etc\nR:marker\n\n"),
+				"etc/marker":           {},
+				"usr/local/bin/node":   node,
+			},
 			on:       found,
 			adaptive: found,
 		},
 		"a shell link and its target belong to different APKs": {
-			files: shellFiles("1"),
-			link:  "bin/sh", target: "/bin/busybox",
+			files:    shellFiles("1"),
+			links:    map[string]string{"bin/sh": "/bin/busybox"},
 			on:       found,
 			adaptive: found,
 		},
 		"a shell link cannot explain other missing bytes": {
 			files: shellFiles("8192"),
-			link:  "bin/sh", target: "/bin/busybox",
-			on: found,
+			links: map[string]string{"bin/sh": "/bin/busybox"},
+			on:    found,
 		},
-		"an installed APK without file records leaves ownership unknown": {
+		"a one-byte installed APK without file records leaves ownership unknown": {
 			files: map[string][]byte{
 				"etc/os-release": []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
 				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:7\no:busybox\nF:bin\nR:busybox\n\n" +
-					"P:vendor-runtime\nV:18.0.0-r0\nA:x86_64\nI:90000\no:vendor-runtime\n\n"),
+					"P:vendor-runtime\nV:18.0.0-r0\nA:x86_64\nI:1\no:vendor-runtime\n\n"),
 				"bin/busybox":  []byte("busybox"),
 				"usr/bin/node": node,
 			},
@@ -327,10 +348,12 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 		t.Run(name, func(t *testing.T) {
 			img, err := crane.Image(tc.files)
 			require.NoError(t, err)
-			if tc.link != "" {
+			if len(tc.links) != 0 {
 				var buf bytes.Buffer
 				tw := tar.NewWriter(&buf)
-				require.NoError(t, tw.WriteHeader(&tar.Header{Name: tc.link, Typeflag: tar.TypeSymlink, Linkname: tc.target, Mode: 0o777}))
+				for name, target := range tc.links {
+					require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777}))
+				}
 				require.NoError(t, tw.Close())
 				layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
 					return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
@@ -346,7 +369,7 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 			require.NoError(t, err)
 			require.NotNil(t, s.Content)
 
-			if tc.link != "" && len(tc.adaptive) == 0 {
+			if len(tc.links) != 0 && len(tc.adaptive) == 0 {
 				require.NotContains(t, s.Annotations, domain.APKOwnershipAnnotation)
 			}
 			if len(tc.adaptive) > 0 {

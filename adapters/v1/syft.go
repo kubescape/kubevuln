@@ -383,6 +383,9 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 	// or failure, late if the deadline fired first - is what makes pullSem serialize the
 	// disk-touching work itself, not just the synchronous portion of the call.
 	dl := deadline.New(s.scanTimeout)
+	// The cataloger can outlive dl.Run. Stop the subsequent ownership
+	// check on either caller cancellation or the generation deadline.
+	checkCtx, cancelCheck := context.WithCancel(ctx)
 	err = dl.Run(func(stopper <-chan struct{}) error {
 		defer releasePullSem()
 		defer endActiveTempDirUse()
@@ -414,9 +417,10 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 		if createErr != nil {
 			return fmt.Errorf("failed to generate SBOM: %w", createErr)
 		}
-		generated <- syftmeta.Catalog{Document: created, APKSizeChecked: syftmeta.CheckAPKSizes(src, created)}
+		generated <- syftmeta.Catalog{Document: created, APKSizeChecked: syftmeta.CheckAPKSizes(checkCtx, src, created)}
 		return nil
 	})
+	cancelCheck()
 	switch {
 	case errors.Is(err, deadline.ErrTimedOut) || errors.Is(err, context.DeadlineExceeded) || (err != nil && strings.Contains(err.Error(), "context deadline exceeded")):
 		metrics.RecordScanFallback(ctx, metrics.ComponentInProcess, metrics.FallbackCategorySizeClassification, metrics.FallbackStrategyIncomplete, metrics.FallbackOutcomeClassified)

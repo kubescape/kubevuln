@@ -244,6 +244,9 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 	// Buffered so the abandoned goroutine below can always publish and exit, even when
 	// nobody is left to receive.
 	generated := make(chan syftmeta.Catalog, 1)
+	// The cataloger can outlive dl.Run. Stop the subsequent ownership
+	// check on either caller cancellation or the generation deadline.
+	checkCtx, cancelCheck := context.WithCancel(ctx)
 	err = dl.Run(func(stopper <-chan struct{}) error {
 		defer endActiveTempDirUse()
 		defer func(src source.Source) {
@@ -276,9 +279,10 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 		if createErr != nil {
 			return fmt.Errorf("failed to generate SBOM: %w", createErr)
 		}
-		generated <- syftmeta.Catalog{Document: created, APKSizeChecked: syftmeta.CheckAPKSizes(src, created)}
+		generated <- syftmeta.Catalog{Document: created, APKSizeChecked: syftmeta.CheckAPKSizes(checkCtx, src, created)}
 		return nil
 	})
+	cancelCheck()
 
 	switch {
 	case errors.Is(err, deadline.ErrTimedOut):

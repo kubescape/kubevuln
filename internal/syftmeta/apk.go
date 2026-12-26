@@ -24,8 +24,8 @@ type Catalog struct {
 // CheckAPKSizes compares each APK's installed size with its recorded regular
 // files before stripping. A relationship alone cannot rule out a truncated
 // package record that kept its first file. No file contents are read.
-func CheckAPKSizes(src source.Source, doc *sbom.SBOM) bool {
-	if doc == nil || src == nil || doc.Artifacts.Packages == nil {
+func CheckAPKSizes(ctx context.Context, src source.Source, doc *sbom.SBOM) bool {
+	if ctx.Err() != nil || doc == nil || src == nil || doc.Artifacts.Packages == nil {
 		return false
 	}
 	entries := make(map[artifact.ID]pkg.ApkDBEntry)
@@ -39,7 +39,7 @@ func CheckAPKSizes(src source.Source, doc *sbom.SBOM) bool {
 		}
 		entries[p.ID()] = entry
 	}
-	if !valid || len(entries) == 0 {
+	if ctx.Err() != nil || !valid || len(entries) == 0 {
 		return false
 	}
 	resolver, err := src.FileResolver(source.SquashedScope)
@@ -55,6 +55,9 @@ func CheckAPKSizes(src source.Source, doc *sbom.SBOM) bool {
 	}
 	contains := make(map[ownership]bool)
 	for _, rel := range doc.Relationships {
+		if ctx.Err() != nil {
+			return false
+		}
 		p, ok := rel.From.(pkg.Package)
 		f, isFile := rel.To.(file.Coordinates)
 		if ok && isFile && p.Type == pkg.ApkPkg && rel.Type == artifact.ContainsRelationship {
@@ -67,9 +70,9 @@ func CheckAPKSizes(src source.Source, doc *sbom.SBOM) bool {
 	links := make(map[string]bool)
 	for id, entry := range entries {
 		left := int64(entry.InstalledSize)
-		hasLink := false
+		hasFile := false
 		for _, record := range entry.Files {
-			if record.Path == "" {
+			if ctx.Err() != nil || record.Path == "" {
 				return false
 			}
 			paths, err := resolver.FilesByPath(record.Path)
@@ -87,12 +90,20 @@ func CheckAPKSizes(src source.Source, doc *sbom.SBOM) bool {
 			}
 			// A changed basename is a leaf link. When only the directory
 			// changed, check the original links before assigning the bytes.
-			if resolved != record.Path && path.Base(resolved) == path.Base(record.Path) && aliases == nil {
-				aliases = apkDirectoryLinks(resolver, entries)
+			hasFile = true
+			original := record.Path
+			if resolved != original && path.Base(resolved) == path.Base(original) {
+				if aliases == nil {
+					aliases = apkSymlinks(ctx, resolver)
+				}
+				original = resolveAPKParents(original, aliases)
+				// Without a recorded leaf link, a mismatch is inconclusive.
+				if ctx.Err() != nil || original == "" || (original != resolved && aliases[original] == "") {
+					return false
+				}
 			}
-			if resolved != record.Path && !throughDirectoryLink(record.Path, resolved, aliases) {
+			if resolved != original {
 				links[resolved] = true
-				hasLink = true
 				continue
 			}
 			meta, err := resolver.FileMetadataByLocation(paths[0])
@@ -105,10 +116,10 @@ func CheckAPKSizes(src source.Source, doc *sbom.SBOM) bool {
 			left -= meta.Size()
 			regular[resolved] = true
 		}
-		// abuild uses 1 for a package with links but no regular file bytes
-		// so apk-tools 2 will extract it. Never forgive a partial byte count.
-		linkOnly := hasLink && entry.InstalledSize == 1 && left == 1
-		if left != 0 && !linkOnly {
+		// abuild records one byte for links and empty files so apk-tools 2
+		// extracts them. Never forgive missing records or a partial byte count.
+		placeholder := hasFile && entry.InstalledSize == 1 && left == 1
+		if left != 0 && !placeholder {
 			return false
 		}
 	}
@@ -117,25 +128,17 @@ func CheckAPKSizes(src source.Source, doc *sbom.SBOM) bool {
 			return false
 		}
 	}
-	return len(regular) > 0
+	return ctx.Err() == nil && len(regular) > 0
 }
 
-// FilesByPath follows even the last symlink. AllLocations exposes the
-// original entries. Index links once and only for ambiguous paths.
-func apkDirectoryLinks(resolver file.Resolver, entries map[artifact.ID]pkg.ApkDBEntry) map[string]string {
-	// Only inspect metadata for ancestors of recorded APK paths.
-	parents := make(map[string]bool)
-	for _, entry := range entries {
-		for _, record := range entry.Files {
-			for dir := path.Dir(record.Path); dir != "/" && dir != "." && !parents[dir]; dir = path.Dir(dir) {
-				parents[dir] = true
-			}
-		}
-	}
+// FilesByPath follows even the last symlink. Only for ambiguous paths,
+// index the original symlinks once. A link target may itself be an alias
+// outside the set of directories listed in the APK database.
+func apkSymlinks(ctx context.Context, resolver file.Resolver) map[string]string {
 	links := make(map[string]string)
-	for loc := range resolver.AllLocations(context.Background()) {
-		if !parents[loc.RealPath] {
-			continue
+	for loc := range resolver.AllLocations(ctx) {
+		if ctx.Err() != nil {
+			continue // drain the producer before closing the image
 		}
 		meta, err := resolver.FileMetadataByLocation(loc)
 		if err != nil || meta.FileInfo == nil || meta.Mode()&fs.ModeSymlink == 0 || meta.LinkDestination == "" {
@@ -150,13 +153,22 @@ func apkDirectoryLinks(resolver file.Resolver, entries map[artifact.ID]pkg.ApkDB
 	return links
 }
 
-// Count /bin/tool as a regular file when /bin points to /usr/bin.
-// Never follow the leaf itself, even when its target has the same name.
-func throughDirectoryLink(record, resolved string, links map[string]string) bool {
-	for dir := path.Dir(record); dir != "/" && dir != "."; dir = path.Dir(dir) {
-		if dest, ok := links[dir]; ok {
-			return path.Join(dest, strings.TrimPrefix(record, dir)) == resolved
+// Resolve directory links without following the leaf itself. A repeated
+// directory link (including a link into its own subtree) is ambiguous.
+func resolveAPKParents(record string, links map[string]string) string {
+	seen := make(map[string]bool)
+	for dir := path.Dir(record); dir != "/" && dir != "."; {
+		dest, ok := links[dir]
+		if !ok {
+			dir = path.Dir(dir)
+			continue
 		}
+		if seen[dir] {
+			return ""
+		}
+		seen[dir] = true
+		record = path.Join(dest, strings.TrimPrefix(record, dir))
+		dir = path.Dir(record)
 	}
-	return false
+	return record
 }
