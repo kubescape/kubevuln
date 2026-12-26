@@ -35,6 +35,7 @@ type ScanResult struct {
 	ErrorMessage     string
 	StatusReason     string
 	ResolvedPlatform string
+	APKSizeChecked   bool
 }
 
 // SBOMScannerClient is the interface for communicating with the sidecar scanner.

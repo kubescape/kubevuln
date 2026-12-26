@@ -229,8 +229,10 @@ type CreateSBOMResponse struct {
 	// The OCI platform ("os/arch[/variant]") actually resolved and used for this scan, set on
 	// success regardless of whether the caller requested one explicitly or left it empty
 	ResolvedPlatform string `protobuf:"bytes,6,opt,name=resolved_platform,json=resolvedPlatform,proto3" json:"resolved_platform,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The returned document's APK file relationships matched installed sizes before stripping.
+	ApkSizeChecked bool `protobuf:"varint,7,opt,name=apk_size_checked,json=apkSizeChecked,proto3" json:"apk_size_checked,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CreateSBOMResponse) Reset() {
@@ -303,6 +305,13 @@ func (x *CreateSBOMResponse) GetResolvedPlatform() string {
 		return x.ResolvedPlatform
 	}
 	return ""
+}
+
+func (x *CreateSBOMResponse) GetApkSizeChecked() bool {
+	if x != nil {
+		return x.ApkSizeChecked
+	}
+	return false
 }
 
 type HealthRequest struct {
@@ -415,14 +424,15 @@ const file_scanner_proto_rawDesc = "" +
 	"\rmax_sbom_size\x18\b \x01(\x05R\vmaxSbomSize\x122\n" +
 	"\x15enable_embedded_sboms\x18\t \x01(\bR\x13enableEmbeddedSboms\x12'\n" +
 	"\x0ftimeout_seconds\x18\n" +
-	" \x01(\x03R\x0etimeoutSeconds\"\xe5\x01\n" +
+	" \x01(\x03R\x0etimeoutSeconds\"\x8f\x02\n" +
 	"\x12CreateSBOMResponse\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\x12#\n" +
 	"\rsbom_document\x18\x02 \x01(\fR\fsbomDocument\x12\x1b\n" +
 	"\tsbom_size\x18\x03 \x01(\x03R\bsbomSize\x12#\n" +
 	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage\x12#\n" +
 	"\rstatus_reason\x18\x05 \x01(\tR\fstatusReason\x12+\n" +
-	"\x11resolved_platform\x18\x06 \x01(\tR\x10resolvedPlatform\"\x0f\n" +
+	"\x11resolved_platform\x18\x06 \x01(\tR\x10resolvedPlatform\x12(\n" +
+	"\x10apk_size_checked\x18\a \x01(\bR\x0eapkSizeChecked\"\x0f\n" +
 	"\rHealthRequest\"@\n" +
 	"\x0eHealthResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x14\n" +

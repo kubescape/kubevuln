@@ -60,8 +60,9 @@ func TestSidecarSBOMAdapter_CreateSBOM_Success(t *testing.T) {
 						{PackageBasicData: v1beta1.PackageBasicData{Name: "test-pkg", Version: "1.0.0"}},
 					},
 				},
-				SBOMSize: 1024,
-				Status:   helpersv1.Learning,
+				SBOMSize:       1024,
+				APKSizeChecked: true,
+				Status:         helpersv1.Learning,
 			}, nil
 		},
 	}
@@ -72,6 +73,7 @@ func TestSidecarSBOMAdapter_CreateSBOM_Success(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, helpersv1.Learning, sbom.Status)
 	assert.NotNil(t, sbom.Content)
+	assert.Equal(t, domain.APKOwnershipSizeChecked, sbom.Annotations[domain.APKOwnershipAnnotation])
 	assert.Len(t, sbom.Content.Artifacts, 1)
 	assert.Equal(t, "test-pkg", sbom.Content.Artifacts[0].Name)
 }

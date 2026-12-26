@@ -44,6 +44,8 @@ message CreateSBOMResponse {
   // The OCI platform ("os/arch[/variant]") actually resolved and used for this scan, set on
   // success regardless of whether the caller requested one explicitly or left it empty
   string resolved_platform = 6;
+  // The returned document's APK file relationships matched installed sizes before stripping.
+  bool apk_size_checked = 7;
 }
 
 message HealthRequest {}

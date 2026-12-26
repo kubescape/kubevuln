@@ -7,7 +7,7 @@ import (
 	"github.com/kubescape/kubevuln/core/domain"
 )
 
-// Import provenance describes the payload being replaced. Merging stale provenance
+// Inventory provenance describes the payload being replaced. Merging stale provenance
 // onto a freshly catalogued payload would misidentify its producer and trust policy.
 func mergeInventoryAnnotations(existing, incoming map[string]string, replace bool) map[string]string {
 	base := maps.Clone(existing)

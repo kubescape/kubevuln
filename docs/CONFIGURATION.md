@@ -433,13 +433,52 @@ RPM's, say). That needs every file list: if an OS package that installed files
 read it from the package database or another tool left it out, or the SBOM
 has no file lists at all, no binary is treated as unowned and none is matched
 by CPE. Packages that installed nothing, such as `gpg-pubkey` or `basesystem`,
-need no list. SBOMs that kubevuln or node-agent generates have package-to-file
-relationships instead of the lists, and no installed size to notice a missing
-list by. The relationships are used when every OS package in the SBOM is an
-APK, as on `wolfi`, `chainguard` and `minimos` images, because an APK's files
-are part of its own database record. On other images, such as RHEL and its
-rebuilds or the dpkg-based `echo`, no binary in a generated SBOM is treated as
-unowned.
+need no list.
+
+Stripping an SBOM removes file lists and installed sizes. Before stripping,
+the in-process scanner and sidecar compare each APK's installed size with
+the total size of its recorded regular files in the image. Only an APK-only OS
+inventory with matching sizes gets
+`kubescape.io/sbom-import-apk-ownership: size-checked-v1`. The provenance
+prefix lets earlier kubevuln writers clear the marker on replacement.
+Only `kubescape.io/sbom-import-source` identifies an imported inventory.
+This catches a package entry that lost one or all of its nonempty file
+records while retaining its installed size. A zero-size APK can have no files.
+The check assumes the recorded size is accurate and cannot detect offsetting
+changes to files or metadata.
+
+Syft can resolve a link and its target to the same path. The target counts
+only toward the APK that owns the regular file, even through a chain of
+directory links. Alpine's one-byte placeholder is accepted for verified empty
+files and for links whose targets have verified owners. A missing file list
+alone cannot explain the placeholder.
+Older APKs can report disk usage in blocks instead of file sizes. The
+original filesystem allocation cannot be verified from image file sizes.
+
+A size mismatch, unresolved link or different package size accounting can
+suppress CPE-only findings. Imported APK inventories and older inventories
+without this check also skip the extra pass. An ordinary rescan can reuse a
+stored inventory. After upgrading the scanner and sidecar, verify that the
+regenerated image SBOM carries the annotation. When node-agent generates the
+SBOM, upgrading kubevuln alone cannot supply that evidence. A producer that
+does not perform the check leaves APK ownership unknown.
+
+A runtime-filtered SBOM may omit the package that owns a binary. During the
+scan, kubevuln checks ownership against the original inventory and matches
+only binaries retained by the filter. The filtered document does not store
+the original inventory. Scanning that subset alone skips the extra pass.
+
+When APK ownership is unknown, the runtime report identifies retained
+binaries whose extra match was skipped. For those package URLs, kubevuln
+preserves a previous local affected OpenVEX statement if the finding is
+absent from both reports. Ordinary vendor findings still follow the current
+assessment. This comparison needs a package URL on the binary.
+
+A change between checked and unchecked ownership invalidates the cached
+image report, even if the tools have the same versions. A runtime scan
+checks the inventory again before using a cached image report. A summary
+refresh drops runtime counts with different ownership evidence until the
+next runtime scan.
 
 ### Backward compatibility
 

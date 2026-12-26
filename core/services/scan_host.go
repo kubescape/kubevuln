@@ -186,6 +186,8 @@ func filterHostSBOM(sbom domain.SBOM, scan ports.ContainerRelevancyScan) (domain
 	if err != nil {
 		return domain.SBOM{}, err
 	}
+	// Ownership uses the original paths, just like the emitted records.
+	filtered.FullInventory = &sbom
 	filtered.Labels[helpersv1.ArtifactTypeMetadataKey] = helpersv1.HostArtifactType
 	profilePaths := paths.ToSlice()
 	slices.Sort(profilePaths)
