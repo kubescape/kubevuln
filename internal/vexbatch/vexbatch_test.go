@@ -1,6 +1,7 @@
 package vexbatch
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -151,6 +152,66 @@ func TestApply_MixedFormats(t *testing.T) {
 		require.Contains(t, ignoredIDs, "CVE-2023-3817")
 	})
 
+	t.Run("preserve the winning source and statement", func(t *testing.T) {
+		matches := newMatches()
+		documents := []Document{
+			{Format: FormatOpenVEX, Path: openvexPath, SourceNamespace: "scanner", SourceName: "open"},
+			{Format: FormatCSAF, Path: csafPath, SourceNamespace: "scanner", SourceName: "csaf"},
+		}
+		remaining, ignored, err := Apply(documents, pkgContext, &matches, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, remaining.Sorted(), 1)
+		require.Len(t, ignored, 2)
+		for _, im := range ignored {
+			require.Len(t, im.AppliedIgnoreRules, 1)
+			rule := im.AppliedIgnoreRules[0]
+			switch im.Vulnerability.ID {
+			case "CVE-2023-1255":
+				require.Regexp(t, "^scanner/open@sha256:[0-9a-f]{64}#/statements/0$", rule.Reason)
+				require.Equal(t, "fixed", rule.VexStatus)
+				require.Empty(t, rule.VexJustification)
+			case "CVE-2023-3817":
+				require.Regexp(t, "^scanner/csaf@sha256:[0-9a-f]{64}#/vulnerabilities/0$", rule.Reason)
+				require.Equal(t, "not_affected", rule.VexStatus)
+				require.Equal(t, "vulnerable_code_not_present", rule.VexJustification)
+			default:
+				t.Fatalf("unexpected ignored match %s", im.Vulnerability.ID)
+			}
+		}
+	})
+
+	t.Run("overlapping feeds report the statement Grype chose once", func(t *testing.T) {
+		for _, tc := range []struct {
+			format  Format
+			path    string
+			id      string
+			pointer string
+			winner  string
+		}{
+			// Grype takes the first chronologically sorted OpenVEX statement
+			// and the most recently released CSAF advisory.
+			{FormatOpenVEX, openvexPath, "CVE-2023-1255", "/statements/0", "old"},
+			{FormatCSAF, csafPath, "CVE-2023-3817", "/vulnerabilities/0", "new"},
+		} {
+			data, err := os.ReadFile(tc.path)
+			require.NoError(t, err)
+			newer := filepath.Join(t.TempDir(), "newer.json")
+			data = bytes.ReplaceAll(data, []byte("2026-01-01"), []byte("2026-02-01"))
+			require.NoError(t, os.WriteFile(newer, data, 0600))
+			first := Document{Format: tc.format, Path: tc.path, SourceNamespace: "scanner", SourceName: "old"}
+			second := Document{Format: tc.format, Path: newer, SourceNamespace: "scanner", SourceName: "new"}
+			for _, docs := range [][]Document{{first, second}, {second, first}} {
+				matches := newMatches()
+				remaining, ignored, err := Apply(docs, pkgContext, &matches, nil, nil)
+				require.NoError(t, err)
+				require.Len(t, remaining.Sorted(), 2)
+				require.Len(t, ignored, 1)
+				require.Equal(t, tc.id, ignored[0].Vulnerability.ID)
+				require.Regexp(t, "^scanner/"+tc.winner+"@sha256:[0-9a-f]{64}#"+tc.pointer+"$", ignored[0].AppliedIgnoreRules[0].Reason)
+			}
+		}
+	})
+
 	t.Run("uppercase and mixed-case formats", func(t *testing.T) {
 		matches := newMatches()
 
@@ -265,4 +326,12 @@ func TestNormalizeDocuments_UnsupportedFormat(t *testing.T) {
 		{Format: "cyclonedx", Path: "vex.json"},
 	})
 	require.EqualError(t, err, "unsupported VEX format \"cyclonedx\"")
+}
+
+func TestNormalizeDocuments_DeduplicatesStagedContent(t *testing.T) {
+	first := Document{Path: "static", Format: FormatOpenVEX, Digest: "a"}
+	second := Document{Path: "subscription", Format: FormatOpenVEX, Digest: "a"}
+	groups, _, err := normalizeDocuments([]Document{first, second})
+	require.NoError(t, err)
+	require.Equal(t, []Document{first}, groups[FormatOpenVEX])
 }

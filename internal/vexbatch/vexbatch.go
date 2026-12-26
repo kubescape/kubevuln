@@ -17,17 +17,20 @@ const (
 )
 
 type Document struct {
-	Format Format
-	Path   string
+	Format          Format
+	Path            string
+	Digest          string // SHA-256 of the staged bytes, if known
+	SourceName      string
+	SourceNamespace string
 }
 
 type documentKey struct {
-	format Format
-	path   string
+	format   Format
+	identity string
 }
 
 // normalizeDocuments canonicalizes document formats, rejects unusable paths,
-// and removes repeated references to the same file and format. It preserves
+// and removes repeated references to the same content or file and format. It preserves
 // first-seen order so applying a batch remains deterministic.
 func normalizeDocuments(documents []Document) (map[Format][]Document, []Format, error) {
 	groups := make(map[Format][]Document)
@@ -49,7 +52,10 @@ func normalizeDocuments(documents []Document) (map[Format][]Document, []Format, 
 			return nil, nil, fmt.Errorf("VEX document %d has an empty path", i)
 		}
 
-		key := documentKey{format: format, path: document.Path}
+		key := documentKey{format: format, identity: "path:" + document.Path}
+		if document.Digest != "" {
+			key.identity = "sha256:" + document.Digest
+		}
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -58,10 +64,8 @@ func normalizeDocuments(documents []Document) (map[Format][]Document, []Format, 
 		if _, exists := groups[format]; !exists {
 			order = append(order, format)
 		}
-		groups[format] = append(groups[format], Document{
-			Format: format,
-			Path:   document.Path,
-		})
+		document.Format = format
+		groups[format] = append(groups[format], document)
 	}
 
 	return groups, order, nil
@@ -90,6 +94,12 @@ func Apply(
 		return matches, ignoredMatches, err
 	}
 
+	// Grype carries prior ignored matches forward. Only attribute matches
+	// that this batch actually suppresses.
+	prior := make(map[match.Fingerprint]bool, len(ignoredMatches))
+	for _, im := range ignoredMatches {
+		prior[im.Fingerprint()] = true
+	}
 	for _, format := range order {
 		group := groups[format]
 
@@ -121,6 +131,11 @@ func Apply(
 				format,
 				err,
 			)
+		}
+		if len(ignoreRules) == 0 {
+			if err := attribute(group, pkgContext, ignoredMatches, prior); err != nil {
+				return nil, nil, fmt.Errorf("attributing %s suppressions: %w", format, err)
+			}
 		}
 	}
 
