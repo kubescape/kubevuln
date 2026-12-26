@@ -156,6 +156,19 @@ func (a *BackendAdapter) getHTTPClient() httputils.IHttpClient {
 	return http.DefaultClient
 }
 
+type reportHTTPError struct {
+	statusCode int
+	body       string
+}
+
+func (e *reportHTTPError) Error() string {
+	if e.body == "" {
+		return fmt.Sprintf("received status code: %d", e.statusCode)
+	}
+	// Escape control characters before this excerpt reaches logs or scan failures.
+	return fmt.Sprintf("received status code: %d, body: %q", e.statusCode, e.body)
+}
+
 // httpPostWithContext is the default HttpPost implementation. Unlike httputils.HttpPostWithRetry (which
 // binds context.Background() to the request and retries on a plain, non-cancellable
 // backoff.Retry loop), it threads the caller's ctx through the request AND the retry loop, so
@@ -163,7 +176,9 @@ func (a *BackendAdapter) getHTTPClient() httputils.IHttpClient {
 // running the full retry budget to completion regardless of cancellation (#446).
 func httpPostWithContext(ctx context.Context, httpClient httputils.IHttpClient, fullURL string, headers map[string]string, body []byte, maxElapsedTime time.Duration) (*http.Response, error) {
 	bo := backoff.NewExponentialBackOff()
-	return backoff.Retry(ctx, func() (*http.Response, error) {
+	var lastStatus *reportHTTPError
+	resp, err := backoff.Retry(ctx, func() (*http.Response, error) {
+		lastStatus = nil
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(body))
 		if err != nil {
 			return nil, backoff.Permanent(err)
@@ -180,16 +195,11 @@ func httpPostWithContext(ctx context.Context, httpClient httputils.IHttpClient, 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			defer resp.Body.Close()
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			bodyStr := strings.TrimSpace(string(bodyBytes))
-			var retryErr error
-			if bodyStr != "" {
-				retryErr = fmt.Errorf("received status code: %d, body: %s", resp.StatusCode, bodyStr)
-			} else {
-				retryErr = fmt.Errorf("received status code: %d", resp.StatusCode)
-			}
+			retryErr := &reportHTTPError{statusCode: resp.StatusCode, body: strings.TrimSpace(string(bodyBytes))}
 			if !shouldRetryReport(resp) {
 				return nil, backoff.Permanent(retryErr)
 			}
+			lastStatus = retryErr
 			if wait, ok := parseRetryAfter(resp); ok {
 				// Rounded because backoff.RetryAfter takes whole seconds, and floored at one
 				// because a zero wait is worse than no header at all: backoff resets its
@@ -209,6 +219,12 @@ func httpPostWithContext(ctx context.Context, httpClient httputils.IHttpClient, 
 		}
 		return resp, nil
 	}, backoff.WithBackOff(bo), backoff.WithMaxElapsedTime(maxElapsedTime))
+	// Backoff returns only the cancellation cause when a retry wait is
+	// interrupted. Keep the status too, but never carry it to a later attempt.
+	if lastStatus != nil && err != nil && errors.Is(err, context.Cause(ctx)) {
+		return nil, fmt.Errorf("%w: %w", err, lastStatus)
+	}
+	return resp, err
 }
 
 // parseRetryAfter reads the standard Retry-After header from resp, in either of its two
