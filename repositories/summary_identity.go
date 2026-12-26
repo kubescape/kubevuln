@@ -13,21 +13,25 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/util/retry"
 )
 
-// Short workload names and container names can both contain '-'. Preserve
-// the legacy key for its first owner. On collision use the same unambiguous
-// input as long workloads, with '/' separating the name and container.
-func alternateSummaryName(workload domain.ScanCommand) string {
+// A hyphen in either component can make two short names indistinguishable.
+// Keep existing reports at their legacy key, but give new ambiguous summaries
+// the same unambiguous encoding as long workloads.
+func ambiguousSummary(kind, name, container string) bool {
+	return kind != "" && kind != "host" && name != "" && container != "" &&
+		(strings.Contains(name, "-") || strings.Contains(container, "-"))
+}
+
+func legacySummaryName(workload domain.ScanCommand) string {
 	kind := strings.ToLower(wlid.GetKindFromWlid(workload.Wlid))
 	name := strings.ToLower(wlid.GetNameFromWlid(workload.Wlid))
 	container := strings.ToLower(workload.ContainerName)
-	if kind == "" || kind == "host" || name == "" || container == "" ||
-		len(validation.IsValidLabelValue(name)) != 0 ||
-		(!strings.Contains(name, "-") && !strings.Contains(container, "-")) {
+	if !ambiguousSummary(kind, name, container) || len(validation.IsValidLabelValue(name)) > 0 {
 		return ""
 	}
-	return sanitizeResourceName(kind + "." + name + "/" + container)
+	return sanitizeResourceName(fmt.Sprintf(vulnSummaryContNameFormat, kind, name, container))
 }
 
 func ownsSummary(workload domain.ScanCommand, summary *v1beta1.VulnerabilityManifestSummary) bool {
@@ -38,50 +42,46 @@ func ownsSummary(workload domain.ScanCommand, summary *v1beta1.VulnerabilityMani
 		strings.EqualFold(summary.Annotations[helpersv1.ContainerNameMetadataKey], workload.ContainerName)
 }
 
-// Once a workload has moved, keep using its alternate key even after the
-// previous owner disappears. Do not guess if a stored identity is unknown.
-func (a *APIServerStore) alternateSummary(ctx context.Context, ns string, workload domain.ScanCommand, name string, opts metav1.GetOptions) (*v1beta1.VulnerabilityManifestSummary, error) {
-	summary, err := a.StorageClient.VulnerabilityManifestSummaries(ns).Get(ctx, name, opts)
-	if errors.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !ownsSummary(workload, summary) {
-		return nil, fmt.Errorf("cannot verify ownership of alternate workload summary %q", name)
-	}
-	return summary, nil
-}
-
 func (a *APIServerStore) writeSummary(ctx context.Context, ns, kind string, manifest *v1beta1.VulnerabilityManifestSummary, opts metav1.GetOptions, merge func(*v1beta1.VulnerabilityManifestSummary) bool, details ...helpers.IDetails) error {
 	store := a.StorageClient.VulnerabilityManifestSummaries(ns)
 	workload, _ := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
-	alternate := alternateSummaryName(workload)
-	if alternate == "" {
+	legacy := legacySummaryName(workload)
+	if legacy == "" {
 		return createOrUpdate(ctx, store, kind, manifest.Name, manifest, opts, merge, details...)
 	}
-	existing, err := a.alternateSummary(ctx, ns, workload, alternate, metav1.GetOptions{ResourceVersion: resourceVersionMetadata})
-	if err != nil {
-		return err
-	}
-	if existing != nil {
-		manifest.Name = alternate
-	}
-	// createOrUpdate invokes merge again after every resourceVersion
-	// conflict. The owner may have changed since the previous attempt.
-	for {
-		collision := false
-		err := createOrUpdate(ctx, store, kind, manifest.Name, manifest, opts, func(current *v1beta1.VulnerabilityManifestSummary) bool {
-			collision = !ownsSummary(workload, current)
-			return !collision && merge(current)
-		}, details...)
-		if err != nil || !collision {
+
+	// Never create an ambiguous legacy key, even after a deletion. Otherwise
+	// two scans racing with the previous owner's deletion could successfully
+	// create different keys for the same workload. Only update the legacy
+	// object if its current resourceVersion still belongs to this owner.
+	useAlternate := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := store.Get(ctx, legacy, metav1.GetOptions{})
+		if errors.IsNotFound(err) || (err == nil && !ownsSummary(workload, current)) {
+			useAlternate = true
+			return nil
+		}
+		if err != nil || !merge(current) {
 			return err
 		}
-		if manifest.Name == alternate {
-			return fmt.Errorf("cannot overwrite another owner's workload summary %q", alternate)
+		_, err = store.Update(ctx, current, metav1.UpdateOptions{})
+		if errors.IsNotFound(err) {
+			useAlternate = true
+			return nil
 		}
-		manifest.Name = alternate
+		return err
+	})
+	if err != nil || !useAlternate {
+		return err
 	}
+
+	var collision bool
+	err = createOrUpdate(ctx, store, kind, manifest.Name, manifest, opts, func(current *v1beta1.VulnerabilityManifestSummary) bool {
+		collision = !ownsSummary(workload, current)
+		return !collision && merge(current)
+	}, details...)
+	if collision {
+		return fmt.Errorf("cannot overwrite another owner's workload summary %q", manifest.Name)
+	}
+	return err
 }

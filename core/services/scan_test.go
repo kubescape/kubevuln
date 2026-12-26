@@ -3041,7 +3041,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				summary, err := repo.GetCVESummary(ctx)
 				require.NoError(t, err)
 				require.NotNil(t, summary)
-				assert.Equal(t, "daemonset-kube-proxy-kube-proxy", summary.Name)
+				assert.Equal(t, "daemonset.kube-proxy-kube-proxy-f0b05637a2a0d8e4", summary.Name)
 				assert.Equal(t, "kube-system", summary.Namespace)
 				ref := summary.Spec.Vulnerabilities.ImageVulnerabilitiesObj
 				assert.Equal(t, current.Name, ref.Name)
@@ -3120,8 +3120,13 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 			if !tc.annotations {
 				summary, err := repo.GetCVESummary(storedCtx)
 				require.NoError(t, err)
+				// An old report at the ambiguous legacy key may lack identity.
+				summaries := repo.StorageClient.VulnerabilityManifestSummaries(summary.Namespace)
+				require.NoError(t, summaries.Delete(ctx, summary.Name, metav1.DeleteOptions{}))
+				summary.Name = "pod-x-a-b"
+				summary.ResourceVersion = ""
 				summary.Annotations = nil
-				_, err = repo.StorageClient.VulnerabilityManifestSummaries(summary.Namespace).Update(ctx, summary, metav1.UpdateOptions{})
+				_, err = summaries.Create(ctx, summary, metav1.CreateOptions{})
 				require.NoError(t, err)
 			}
 

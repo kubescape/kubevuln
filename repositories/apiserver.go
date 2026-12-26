@@ -1073,14 +1073,18 @@ func (a *APIServerStore) GetCVESummary(ctx context.Context) (*v1beta1.Vulnerabil
 		workloadNamespace = a.Namespace
 	}
 	workload, _ := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
-	alternate := alternateSummaryName(workload)
-	if alternate != "" {
-		summary, err := a.alternateSummary(ctx, workloadNamespace, workload, alternate, metav1.GetOptions{})
-		if err != nil || summary != nil {
-			return summary, err
+	legacy := legacySummaryName(workload)
+	store := a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace)
+	if legacy != "" {
+		current, err := store.Get(ctx, legacy, metav1.GetOptions{})
+		if err == nil && ownsSummary(workload, current) {
+			return current, nil
+		}
+		if err != nil && !errors.IsNotFound(err) {
+			return nil, err
 		}
 	}
-	manifest, err := a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace).Get(ctx, name, metav1.GetOptions{})
+	manifest, err := store.Get(ctx, name, metav1.GetOptions{})
 	switch {
 	case errors.IsNotFound(err):
 		logger.L().Debug("summary CVE manifest not found in storage",
@@ -1097,8 +1101,8 @@ func (a *APIServerStore) GetCVESummary(ctx context.Context) (*v1beta1.Vulnerabil
 	logger.L().Debug("got summary CVE manifest from storage",
 		helpers.String("name", name),
 		helpers.String("namespace", workloadNamespace))
-	if alternate != "" && !ownsSummary(workload, manifest) {
-		return nil, nil
+	if legacy != "" && !ownsSummary(workload, manifest) {
+		return nil, fmt.Errorf("cannot verify ownership of workload summary %q", name)
 	}
 	return manifest, nil
 }
@@ -1296,6 +1300,8 @@ func enrichSummaryManifestObjectLabels(ctx context.Context, labels map[string]st
 	return enrichedLabels, nil
 }
 
+// GetCVESummaryK8sResourceName returns the key for a new summary. Use
+// GetCVESummary to resolve existing reports that may still use a legacy key.
 func GetCVESummaryK8sResourceName(ctx context.Context) (string, error) {
 	return GetCVESummaryK8sResourceNameWithCVEName(ctx, "")
 }
@@ -1378,12 +1384,10 @@ func GetCVESummaryK8sResourceNameWithCVEName(ctx context.Context, cveName string
 	}
 
 	rawName := fmt.Sprintf(vulnSummaryContNameFormat, kind, name, contName)
-	// Pod "a-b" with container "c" and pod "a" with container "b-c" get the same name here. It has
-	// to stay for the summaries already stored under it. A workload whose name does not fit a label
-	// never had one stored, so it gets a name of its own: the "/", which no Kubernetes name contains,
-	// makes sanitizeResourceName append a hash, and the "." after the kind, where the names above
-	// have a "-", keeps it apart from a container that is called like that hash.
-	if kind != "" && len(validation.IsValidLabelValue(name)) > 0 {
+	// "/" cannot appear in either name and makes sanitizeResourceName
+	// include a hash. The "." separates this key space from legacy keys
+	// even if a container name ends with the same hash.
+	if kind != "" && (len(validation.IsValidLabelValue(name)) > 0 || ambiguousSummary(kind, name, contName)) {
 		rawName = kind + "." + name + "/" + contName
 	}
 	res := sanitizeResourceName(rawName)
