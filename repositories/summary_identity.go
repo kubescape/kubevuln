@@ -43,30 +43,51 @@ func ownsSummary(workload domain.ScanCommand, summary *v1beta1.VulnerabilityMani
 		strings.EqualFold(summary.Annotations[helpersv1.ContainerNameMetadataKey], workload.ContainerName)
 }
 
+func getOwnedSummary(ctx context.Context, store spdxv1beta1.VulnerabilityManifestSummaryInterface, workload domain.ScanCommand, name string) (*v1beta1.VulnerabilityManifestSummary, error) {
+	summary, err := store.Get(ctx, name, metav1.GetOptions{})
+	if errors.IsNotFound(err) || (err == nil && !ownsSummary(workload, summary)) {
+		return nil, nil
+	}
+	return summary, err
+}
+
+func isLegacyStub(s *v1beta1.VulnerabilityManifestSummary) bool {
+	return s.Annotations[helpersv1.StatusMetadataKey] == helpersv1.UnsupportedSchema && !summaryHasVulnerabilityData(s)
+}
+
+// AlternateRuntimeReference recovers a candidate for cache validation when
+// an older writer published only the image summary at the legacy key. Never
+// expose the alternate's counts as the current result without a refresh.
+func (a *APIServerStore) AlternateRuntimeReference(ctx context.Context, summary *v1beta1.VulnerabilityManifestSummary) (string, error) {
+	workload, _ := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
+	legacy := legacySummaryName(workload)
+	image := summary.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name
+	if legacy == "" || summary.Name != legacy || image == "" || !ownsSummary(workload, summary) {
+		return "", nil
+	}
+	name, err := GetCVESummaryK8sResourceName(ctx)
+	if err != nil {
+		return "", err
+	}
+	store := a.StorageClient.VulnerabilityManifestSummaries(summary.Namespace)
+	alternate, err := getOwnedSummary(ctx, store, workload, name)
+	if err != nil || alternate == nil || alternate.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name != image {
+		return "", err
+	}
+	return alternate.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name, nil
+}
+
 // A rolled-back writer can leave a status-only stub at the legacy key
 // after a real report was stored at the alternate key. Reads and writes
 // must agree on which report to refresh, including after a conflict.
 func lookupOwnedSummary(ctx context.Context, store spdxv1beta1.VulnerabilityManifestSummaryInterface, workload domain.ScanCommand, legacy, alternate string) (*v1beta1.VulnerabilityManifestSummary, error) {
-	current, err := store.Get(ctx, legacy, metav1.GetOptions{})
-	if errors.IsNotFound(err) || (err == nil && !ownsSummary(workload, current)) {
-		return nil, nil
+	current, err := getOwnedSummary(ctx, store, workload, legacy)
+	if err != nil || current == nil || !isLegacyStub(current) {
+		return current, err
 	}
-	if err != nil {
-		return nil, err
-	}
-	if current.Annotations[helpersv1.StatusMetadataKey] != helpersv1.UnsupportedSchema || summaryHasVulnerabilityData(current) {
-		return current, nil
-	}
-
-	report, err := store.Get(ctx, alternate, metav1.GetOptions{})
-	if errors.IsNotFound(err) {
-		return current, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if ownsSummary(workload, report) && summaryHasVulnerabilityData(report) {
-		return report, nil
+	report, err := getOwnedSummary(ctx, store, workload, alternate)
+	if err != nil || (report != nil && summaryHasVulnerabilityData(report)) {
+		return report, err
 	}
 	return current, nil
 }
@@ -89,7 +110,9 @@ func (a *APIServerStore) writeSummary(ctx context.Context, ns, kind string, mani
 		if err != nil {
 			return err
 		}
-		if current == nil || current.Name != legacy {
+		// A rollback stub stays a fallback even if the alternate disappears
+		// between two scans. Both writers must target the same key.
+		if current == nil || current.Name != legacy || isLegacyStub(current) {
 			useAlternate = true
 			return nil
 		}

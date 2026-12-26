@@ -3162,16 +3162,21 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 	x := strings.Repeat("a", 62)
 	stored := domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: "a-b", Wlid: "wlid://cluster-minikube/namespace-default/pod-x"}
 	for _, tc := range []struct {
-		name         string
-		stored       domain.ScanCommand
-		wlid         string
-		container    string
-		annotations  bool
-		rollbackStub bool
-		wantRelevant int64
+		name          string
+		stored        domain.ScanCommand
+		wlid          string
+		container     string
+		annotations   bool
+		rollbackStub  bool
+		rollbackImage string
+		staleRuntime  bool
+		wantRelevant  int64
 	}{
 		{name: "same workload", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, wantRelevant: 1},
 		{name: "rollback stub at legacy key", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackStub: true, wantRelevant: 1},
+		{name: "rollback image only", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "imageSlug", wantRelevant: 1},
+		{name: "rollback stale runtime", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "imageSlug", staleRuntime: true},
+		{name: "rollback different image", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "other"},
 		{name: "same workload, other spelling", stored: stored, wlid: "wlid://cluster-Minikube-2/namespace-default/Pod-X", container: "A-B", annotations: true, wantRelevant: 1},
 		{name: "other workload", stored: stored, wlid: "wlid://cluster-minikube/namespace-default/pod-x-a", container: "b", annotations: true},
 		{name: "other workload with a long name", stored: domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: "a-b", Wlid: "wlid://cluster-minikube/namespace-default/pod-" + x},
@@ -3190,21 +3195,29 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 			}
 			relevant := cve
 			relevant.Name = "runtime"
+			if tc.staleRuntime {
+				relevant.CVEDBVersion = "old-db"
+			}
 			storedCtx := addTimestamp(enrichContext(ctx, tc.stored, s.Version()))
 			require.NoError(t, repo.StoreCVE(storedCtx, cve, false))
 			require.NoError(t, repo.StoreCVE(storedCtx, relevant, true))
 			require.NoError(t, repo.StoreCVESummary(storedCtx, cve, relevant, true))
-			if tc.rollbackStub {
-				// A rolled-back writer only knows the legacy name. Its status-only
-				// stub must not hide the runtime report when the new writer returns.
+			if tc.rollbackStub || tc.rollbackImage != "" {
+				// An older writer only knows the legacy name. It can create
+				// a status-only stub or an image report without runtime data.
 				summaries := repo.StorageClient.VulnerabilityManifestSummaries("default")
-				_, err := summaries.Create(ctx, &v1beta1.VulnerabilityManifestSummary{
+				legacy := &v1beta1.VulnerabilityManifestSummary{
 					ObjectMeta: metav1.ObjectMeta{Name: "pod-x-a-b", Namespace: "default", Annotations: map[string]string{
 						helpersv1.WlidMetadataKey:          tc.stored.Wlid,
 						helpersv1.ContainerNameMetadataKey: tc.stored.ContainerName,
-						helpersv1.StatusMetadataKey:        helpersv1.UnsupportedSchema,
 					}},
-				}, metav1.CreateOptions{})
+				}
+				if tc.rollbackStub {
+					legacy.Annotations[helpersv1.StatusMetadataKey] = helpersv1.UnsupportedSchema
+				} else {
+					legacy.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name = tc.rollbackImage
+				}
+				_, err := summaries.Create(ctx, legacy, metav1.CreateOptions{})
 				require.NoError(t, err)
 			}
 			if !tc.annotations {
@@ -3233,6 +3246,11 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 			assert.Equal(t, tc.wantRelevant == 1, got.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name == relevant.Name)
 			if tc.rollbackStub {
 				assert.NotEqual(t, "pod-x-a-b", got.Name)
+			}
+			if tc.rollbackImage != "" {
+				legacy, err := repo.StorageClient.VulnerabilityManifestSummaries("default").Get(ctx, "pod-x-a-b", metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantRelevant, legacy.Spec.Severities.High.Relevant)
 			}
 			if tc.name == "other workload" {
 				first, err := repo.GetCVESummary(storedCtx)

@@ -115,6 +115,41 @@ func TestSummaryCollisionLegacyStub(t *testing.T) {
 	require.ErrorIs(t, err, unavailable)
 }
 
+func TestSummaryCollisionAlternateDeletedDuringWrite(t *testing.T) {
+	client := newFakeStorageClientset()
+	store := newFakeAPIServerStore("kubescape", client.SpdxV1beta1())
+	ctx := collidingWorkloads(t)[0]
+	require.NoError(t, store.StoreCVESummary(ctx, domain.CVEManifest{Name: "original"}, domain.CVEManifest{Name: "runtime"}, true))
+	alternate, err := GetCVESummaryK8sResourceName(ctx)
+	require.NoError(t, err)
+	seedLegacySummary(t, store, ctx)
+	require.NoError(t, store.StoreCVESummaryStub(ctx, helpersv1.UnsupportedSchema))
+
+	// Pause the newer scan's Create after key selection. Delete its target
+	// and complete the older scan before allowing the newer one to resume.
+	// The two clients share storage, but each has its own reactor lock.
+	peer := newFakeStorageClientset()
+	peer.PrependReactor("*", "*", k8stesting.ObjectReaction(client.Tracker()))
+	older := newFakeAPIServerStore("kubescape", peer.SpdxV1beta1())
+	interleaved := false
+	client.PrependReactor("create", "vulnerabilitymanifestsummaries", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		require.NoError(t, client.Tracker().Delete(action.GetResource(), "n", alternate))
+		earlier := context.WithValue(ctx, domain.TimestampKey{}, int64(2))
+		require.NoError(t, older.StoreCVESummary(earlier, domain.CVEManifest{Name: "older"}, domain.CVEManifest{}, false))
+		interleaved = true
+		return false, nil, nil
+	})
+	later := context.WithValue(ctx, domain.TimestampKey{}, int64(3))
+	require.NoError(t, store.StoreCVESummary(later, domain.CVEManifest{Name: "newer"}, domain.CVEManifest{Name: "new-runtime"}, true))
+	require.True(t, interleaved)
+	got, err := store.GetCVESummary(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, "newer", got.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name)
+	require.Equal(t, "new-runtime", got.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name)
+	require.Equal(t, alternate, got.Name)
+}
+
 func TestConcurrentSummaryCollision(t *testing.T) {
 	store := NewFakeAPIServerStorage("kubescape")
 	contexts := collidingWorkloads(t)

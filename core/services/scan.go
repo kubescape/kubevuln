@@ -1084,6 +1084,12 @@ func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVE
 	return cve, filteredCve, exceptions, preserveRelevancy, err
 }
 
+// Stores that support legacy and alternate summary keys can recover a
+// missing runtime reference for the same workload, container and image.
+type alternateRuntimeReader interface {
+	AlternateRuntimeReference(context.Context, *v1beta1.VulnerabilityManifestSummary) (string, error)
+}
+
 // refreshCachedCVESummary updates the workload's reference and counts without
 // discarding valid runtime findings from an earlier scan of the same image.
 func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CVEManifest, preserveRelevancy bool, exceptions exceptionSnapshot) error {
@@ -1095,7 +1101,14 @@ func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CV
 		}
 		workload, _ := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
 		if summary != nil && summary.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name == cve.Name && isSummaryOf(summary, workload) {
-			if name := summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name; name != "" {
+			name := summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name
+			if reader, ok := s.cveRepository.(alternateRuntimeReader); ok && name == "" {
+				name, err = reader.AlternateRuntimeReference(ctx, summary)
+				if err != nil {
+					return fmt.Errorf("getting alternate runtime reference: %w", err)
+				}
+			}
+			if name != "" {
 				// GetCVE checks scanner/database versions and uses the configured
 				// storage namespace, repairing legacy workload-namespace references.
 				cvep, err = s.cveRepository.GetCVE(ctx, name, cve.SBOMCreatorVersion, cve.CVEScannerVersion, cve.CVEDBVersion)
