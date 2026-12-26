@@ -39,9 +39,6 @@ type CVEManifest struct {
 	// CachedResourceVersion binds exception-only updates to the report that
 	// was evaluated. Fresh scans leave it empty.
 	CachedResourceVersion string `json:"-"`
-	// CachedNamespace identifies the actual location of a cached report
-	// when checking legacy summary references.
-	CachedNamespace string `json:"-"`
 
 	// ReportCreatedAt is the successful vulnerability evaluation time. Zero means
 	// unknown; cache hits and SecurityException-only rewrites preserve this value.

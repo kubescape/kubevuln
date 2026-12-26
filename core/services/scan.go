@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -1101,25 +1102,22 @@ func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CV
 				if err != nil {
 					return fmt.Errorf("getting cached relevancy CVE %q: %w", name, err)
 				}
-				// A complete refresh may have re-evaluated these counts without
-				// rewriting the runtime report. Leave a valid summary intact on a
-				// degraded lookup, but still repair legacy namespace references.
-				refs := summary.Spec.Vulnerabilities
-				if !exceptions.complete && cvep.Content != nil &&
-					refs.ImageVulnerabilitiesObj.Namespace == cve.CachedNamespace &&
-					refs.WorkloadVulnerabilitiesObj.Namespace == cvep.CachedNamespace {
-					return nil
-				}
 			}
 		}
 	}
-	// The image cache is shared. Its exception set may already be current
-	// while this workload's runtime findings still reflect an older one.
-	// Recompute the counts from the same snapshot without rewriting the
-	// runtime report owned by ScanCP or dropping any partial suppressions.
+	// Another workload may already have refreshed the shared image. Apply
+	// the same complete snapshot to this workload's runtime report and save
+	// any changes before publishing counts that reference it. On a degraded
+	// lookup, count only the matches actually stored.
 	if cvep.Content != nil && exceptions.complete {
+		previous := cvep.Content.IgnoredMatches
 		cvep.Content = v1.RestoreSuppressedMatches(cvep.Content)
 		cvep = s.filterManifest(ctx, cvep, exceptions.policies)
+		if cvep.Annotations[incompleteExceptions] == "true" || !reflect.DeepEqual(previous, cvep.Content.IgnoredMatches) {
+			if err := s.storeCVEManifest(ctx, cvep, true); err != nil {
+				return fmt.Errorf("refreshing cached relevancy: %w", err)
+			}
+		}
 	}
 	if err := s.cveRepository.StoreCVESummary(ctx, cve, cvep, cvep.Content != nil); err != nil {
 		return fmt.Errorf("storing cached CVE summary for %q: %w", cve.Name, err)

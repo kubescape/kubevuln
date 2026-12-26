@@ -2993,6 +2993,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			missingRelevancy  bool
 			outdatedRelevancy bool
 			runtimeSuppressed bool
+			runtimeWriteErr   error
 			exceptionErr      error
 		}{
 			{name: "upgraded image"},
@@ -3001,6 +3002,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			{name: "unchanged exception", suppressed: true},
 			{name: "same image preserves relevancy", sameImage: true},
 			{name: "runtime exception no longer applies", sameImage: true, runtimeSuppressed: true},
+			{name: "runtime write fails", sameImage: true, runtimeSuppressed: true, runtimeWriteErr: errors.New("runtime update rejected")},
 			{name: "degraded lookup retains runtime exception", sameImage: true, runtimeSuppressed: true, suppressed: true, exceptionErr: domain.ErrExceptionsDegraded},
 			{name: "same image missing relevancy", sameImage: true, missingRelevancy: true},
 			{name: "same image outdated relevancy", sameImage: true, outdatedRelevancy: true},
@@ -3073,11 +3075,18 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				cached, err := repo.GetCVE(ctx, current.Name, sbomVer, cveVer, dbVer)
 				require.NoError(t, err)
 				require.NotNil(t, cached.Content)
+				scan := s.ScanCVE
 				if flow == "ScanRegistry" {
-					require.NoError(t, s.ScanRegistry(ctx))
-				} else {
-					require.NoError(t, s.ScanCVE(ctx))
+					scan = s.ScanRegistry
 				}
+				if tc.runtimeWriteErr != nil {
+					failing := &failingResultRepository{CVERepository: counting, manifestErr: tc.runtimeWriteErr, onlyRelevant: true}
+					s.cveRepository = failing
+					require.ErrorIs(t, scan(ctx), tc.runtimeWriteErr)
+					assert.Zero(t, failing.summaryCalls, "must not publish counts for an unsaved runtime report")
+					return
+				}
+				require.NoError(t, scan(ctx))
 				summary, err := repo.GetCVESummary(ctx)
 				require.NoError(t, err)
 				require.NotNil(t, summary)
@@ -3109,11 +3118,20 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 					relevantRef := summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj
 					assert.Equal(t, relevant.Name, relevantRef.Name)
 					assert.Equal(t, "custom-storage", relevantRef.Namespace)
+					runtimeReport, err := repo.StorageClient.VulnerabilityManifests(relevantRef.Namespace).Get(ctx, relevantRef.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					assert.True(t, runtimeReport.Spec.Metadata.WithRelevancy)
+					assert.Equal(t, relevant.ReportCreatedAt, runtimeReport.Spec.Metadata.Report.CreatedAt.Time)
+					// This runtime fixture contains only one high finding.
+					assert.Equal(t, summary.Spec.Severities.High.Relevant, int64(len(runtimeReport.Spec.Payload.Matches)))
+					assert.Len(t, runtimeReport.Spec.Payload.IgnoredMatches, 1-int(wantRelevant))
 				} else {
 					assert.Empty(t, summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name)
 					assert.Zero(t, summary.Spec.Severities.High.Relevant)
 				}
-				if !tc.deletedException {
+				if tc.runtimeSuppressed && tc.exceptionErr == nil {
+					assert.Equal(t, 1, counting.storeCVECalls, "only the stale runtime report needs updating")
+				} else if !tc.deletedException {
 					assert.Zero(t, counting.storeCVECalls, "refreshing a summary must not rewrite an unchanged manifest")
 				}
 				require.Len(t, platform.submitted, 1)
@@ -3121,21 +3139,17 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 					assert.Contains(t, matchIDs(platform.submitted[0].Content.Matches), "CVE-A", "backend still receives unfiltered findings")
 				}
 				if tc.runtimeSuppressed && tc.exceptionErr == nil {
-					// Only the summary was refreshed. A degraded retry must
-					// not copy stale counts back from the runtime manifest.
+					// A degraded retry must preserve both the report and its counts.
 					platform.getExceptionsErr = domain.ErrExceptionsDegraded
-					if flow == "ScanRegistry" {
-						require.NoError(t, s.ScanRegistry(ctx))
-					} else {
-						require.NoError(t, s.ScanCVE(ctx))
-					}
+					require.NoError(t, scan(ctx))
 					after, err := repo.GetCVESummary(ctx)
 					require.NoError(t, err)
 					require.NotNil(t, after)
 					require.Equal(t, int64(1), after.Spec.Severities.High.Relevant)
 					runtimeReport, err := repo.GetCVE(ctx, relevant.Name, sbomVer, cveVer, dbVer)
 					require.NoError(t, err)
-					require.Len(t, runtimeReport.Content.IgnoredMatches, 1)
+					require.Empty(t, runtimeReport.Content.IgnoredMatches)
+					assert.Equal(t, []string{"CVE-B"}, matchIDs(runtimeReport.Content.Matches))
 				}
 			})
 		}
@@ -4943,7 +4957,7 @@ func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 					if scenario == "changing exceptions" {
 						ignored := manifest.Spec.Payload.IgnoredMatches
 						require.Len(t, ignored, 1, "both manifests must use the same exceptions")
-						require.Equal(t, "CVE-A", ignored[0].Match.Vulnerability.ID)
+						require.Equal(t, "CVE-A", ignored[0].Vulnerability.ID)
 					}
 				}
 				return
@@ -4985,7 +4999,7 @@ func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 					require.NoError(t, err)
 					require.NotEqual(t, "true", stored.Annotations[incompleteExceptions])
 					require.Len(t, stored.Spec.Payload.IgnoredMatches, 1)
-					require.Equal(t, "CVE-B", stored.Spec.Payload.IgnoredMatches[0].Match.Vulnerability.ID)
+					require.Equal(t, "CVE-B", stored.Spec.Payload.IgnoredMatches[0].Vulnerability.ID)
 					return
 				}
 				if scenario == "partial suppression retry" {
@@ -4993,7 +5007,7 @@ func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
 					require.NoError(t, err)
 					require.NotNil(t, cached.Content)
 					require.Len(t, cached.Content.IgnoredMatches, 1)
-					require.Equal(t, "CVE-B", cached.Content.IgnoredMatches[0].Match.Vulnerability.ID)
+					require.Equal(t, "CVE-B", cached.Content.IgnoredMatches[0].Vulnerability.ID)
 				}
 				platform.exceptions = nil
 				require.ErrorIs(t, scan(ctx), domain.ErrExceptionsDegraded)

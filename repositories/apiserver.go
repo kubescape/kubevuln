@@ -1046,7 +1046,6 @@ func (a *APIServerStore) GetCVE(ctx context.Context, name, SBOMCreatorVersion, C
 	return domain.CVEManifest{
 		Name:                  name,
 		CachedResourceVersion: manifest.ResourceVersion,
-		CachedNamespace:       manifest.Namespace,
 		ReportCreatedAt:       manifest.Spec.Metadata.Report.CreatedAt.Time,
 		Annotations:           manifest.Annotations,
 		Labels:                manifest.Labels,
