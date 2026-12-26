@@ -18,7 +18,10 @@ import (
 	"github.com/anchore/grype/grype/vulnerability/mock"
 	"github.com/anchore/syft/syft/cpe"
 	syftPkg "github.com/anchore/syft/syft/pkg"
+	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/kubevuln/config"
+	"github.com/kubescape/kubevuln/core/domain"
+	"github.com/kubescape/kubevuln/repositories"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +30,38 @@ func Test_grypeAdapter_Version(t *testing.T) {
 	g := NewGrypeAdapter("", config.CVEMatchingOn, nil)
 	version := g.Version()
 	assert.NotEqual(t, version, "")
+}
+
+func TestGrypeAdapter_TrustedVendorCache(t *testing.T) {
+	original := []string{"wolfi", "echo"}
+	changed := []string{"wolfi"}
+	equivalent := []string{" ECHO ", "wolfi", "echo", ""}
+	version := func(vendors []string) string {
+		return NewGrypeAdapter("", config.CVEMatchingAdaptive, vendors).Version()
+	}
+	assert.Equal(t, version(original), version(equivalent))
+	assert.NotEqual(t, version(original), version(changed))
+	for _, mode := range []config.CVEMatchingMode{config.CVEMatchingOff, config.CVEMatchingOn} {
+		assert.Equal(t, NewGrypeAdapter("", mode, original).Version(), NewGrypeAdapter("", mode, changed).Version())
+	}
+
+	ctx := context.Background()
+	store := repositories.NewFakeAPIServerStorage("kubescape")
+	manifest := domain.CVEManifest{
+		Name:              "example-image",
+		Annotations:       map[string]string{helpersv1.ToolVersionMetadataKey: "same-sbom"},
+		CVEScannerVersion: version(original),
+		CVEDBVersion:      "same-db",
+	}
+	require.NoError(t, store.StoreCVE(ctx, manifest, false))
+	lookup := func(vendors []string) domain.CVEManifest {
+		t.Helper()
+		got, err := store.GetCVE(ctx, manifest.Name, "same-sbom", version(vendors), manifest.CVEDBVersion)
+		require.NoError(t, err)
+		return got
+	}
+	require.NotNil(t, lookup(equivalent).Content)
+	assert.Nil(t, lookup(changed).Content)
 }
 
 func Test_grypeAdapter_resolveUseDefaultMatchers(t *testing.T) {

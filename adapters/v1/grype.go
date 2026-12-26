@@ -2,7 +2,9 @@ package v1
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -852,6 +854,15 @@ const grypeMatchingPolicyRevision = "2"
 // setting that changes the results, since the cache reuses a manifest of the same version.
 func (g *GrypeAdapter) Version() string {
 	v := tools.PackageVersion("github.com/anchore/grype")
+	if g.matchingMode == config.CVEMatchingAdaptive {
+		// Hash the normalized set in a stable order. Length prefixes keep
+		// vendor names containing separators distinct from multiple names.
+		h := sha256.New()
+		for _, vendor := range slices.Sorted(maps.Keys(g.trustedVendors)) {
+			_, _ = fmt.Fprintf(h, "%d:%s", len(vendor), vendor)
+		}
+		v += fmt.Sprintf("-vendors-%x", h.Sum(nil)[:8])
+	}
 	v += "-matching-" + string(g.matchingMode) + "-policy-" + grypeMatchingPolicyRevision
 	g.mu.RLock()
 	defer g.mu.RUnlock()
