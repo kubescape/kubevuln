@@ -86,12 +86,18 @@ func nodeCVEProvider() vulnerability.Provider {
 	})
 }
 
-func scanIDs(t *testing.T, mode config.CVEMatchingMode, s domain.SBOM) []string {
+func scanBinaryReport(t *testing.T, mode config.CVEMatchingMode, s domain.SBOM) domain.CVEManifest {
 	t.Helper()
 	g := NewGrypeAdapter("", mode, []string{"redhat", "wolfi", "echo", "alpine"})
 	g.store, g.dbStatus = nodeCVEProvider(), &vulnerability.ProviderStatus{}
 	report, err := g.ScanSBOM(context.Background(), s)
 	require.NoError(t, err)
+	return report
+}
+
+func scanIDs(t *testing.T, mode config.CVEMatchingMode, s domain.SBOM) []string {
+	t.Helper()
+	report := scanBinaryReport(t, mode, s)
 	var ids []string
 	for _, m := range report.Content.Matches {
 		ids = append(ids, m.Vulnerability.ID+" "+m.Artifact.Name+" "+m.Artifact.Version)
@@ -146,6 +152,23 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesByCPE(t *testing.T) {
 		s := rhelSBOM(t, bash, rpmWithoutFileList("basesystem", "11-13.el9", 0), nodeBinaryAt("18.0.0", "/usr/local/bin/node"))
 		assert.Equal(t, found, scanIDs(t, config.CVEMatchingAdaptive, s))
 	})
+}
+
+func TestAdaptiveRuntimeUsesFullInventory(t *testing.T) {
+	node := nodeBinaryAt("18.0.0", "/usr/local/bin/node")
+	bash := rpmOwning("bash", "5.1.8-9.el9", "/usr/bin/bash")
+	full := rhelSBOM(t, bash, node)
+	filtered := rhelSBOM(t, node)
+	filtered.Annotations = map[string]string{helpersv1.InstanceIDMetadataKey: "runtime"}
+	assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, filtered), "a subset alone cannot establish ownership")
+	filtered.FullInventory = &full
+	want := scanIDs(t, config.CVEMatchingAdaptive, full)
+	require.NotEmpty(t, want)
+	assert.Equal(t, want, scanIDs(t, config.CVEMatchingAdaptive, filtered))
+
+	// A package missing from the runtime subset may own this same binary.
+	full = rhelSBOM(t, bash, rpmOwning("nodejs", "16.0", "/usr/local/bin/node"), node)
+	assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, filtered))
 }
 
 // The SBOMs above keep the OS packages' file lists and installed sizes. StripSBOM removes
@@ -211,8 +234,16 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInStrippedSBOM(t *testing.T)
 				stripped.Annotations[domain.SBOMImportSource] = "oci-attestation-v1"
 				assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped), "an import cannot assert local inventory checks")
 				delete(stripped.Annotations, domain.SBOMImportSource)
+				full := stripped
+				full.Annotations = map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipSizeChecked}
 				stripped.Annotations[helpersv1.InstanceIDMetadataKey] = "runtime"
 				assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped), "filtered inventories cannot prove ownership")
+				stripped.FullInventory = &full
+				assert.Equal(t, tc.want, scanIDs(t, config.CVEMatchingAdaptive, stripped))
+				full.Annotations = nil
+				assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped))
+				report := scanBinaryReport(t, config.CVEMatchingAdaptive, full)
+				assert.Equal(t, domain.APKOwnershipUnknown, report.Annotations[domain.APKOwnershipAnnotation])
 			}
 		})
 	}

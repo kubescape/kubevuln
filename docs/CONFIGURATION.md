@@ -454,13 +454,22 @@ original filesystem allocation cannot be verified from image file sizes.
 
 A size mismatch, unresolved link or different package size accounting can
 suppress CPE-only findings. Imported APK inventories and older inventories
-without this check also skip the extra pass. Rescan the image to regenerate
-the inventory after upgrading the scanner and sidecar.
+without this check also skip the extra pass. An ordinary rescan can reuse a
+stored inventory. After upgrading the scanner and sidecar, verify that the
+regenerated image SBOM carries the annotation. When node-agent generates the
+SBOM, upgrading kubevuln alone cannot supply that evidence. A producer that
+does not perform the check leaves APK ownership unknown.
 
-A runtime-filtered SBOM may omit entire packages, including the package that
-owns a binary. The adaptive matcher skips the extra binary CPE pass on these
-subsets. This can omit a CPE-only finding from a runtime report even when it
-appears in the full image report.
+A runtime-filtered SBOM may omit the package that owns a binary. During the
+scan, kubevuln checks ownership against the original inventory and matches
+only binaries retained by the filter. The filtered document does not store
+the original inventory. Scanning that subset alone skips the extra pass.
+
+When an adaptive image report records unknown APK ownership, a finding
+missing from both reports cannot establish that a component stopped loading.
+Existing affected OpenVEX statements for those findings are retained.
+A change between checked and unchecked ownership invalidates the cached
+image report, even if the scanner and database versions are unchanged.
 
 ### Backward compatibility
 

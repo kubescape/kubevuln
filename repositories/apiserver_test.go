@@ -1076,6 +1076,25 @@ func TestAPIServerStore_storeVEX_updateRestoresNotAffected(t *testing.T) {
 	emptyContent.Matches = nil
 	emptyFiltered.Content = &emptyContent
 
+	// If both reports omit a previous finding because APK ownership
+	// could not be verified, the component may still be loaded.
+	unchecked := cveManifest
+	unchecked.Content = &emptyContent
+	unchecked.Annotations = map[string]string{
+		helpersv1.ImageIDMetadataKey:  cveManifest.Annotations[helpersv1.ImageIDMetadataKey],
+		domain.APKOwnershipAnnotation: domain.APKOwnershipUnknown,
+	}
+	require.NoError(t, a.StoreVEX(ctx, unchecked, emptyFiltered, false))
+	after, err := a.StorageClient.OpenVulnerabilityExchangeContainers(a.Namespace).Get(ctx, cveManifest.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	stillAffected := 0
+	for _, stmt := range after.Spec.Statements {
+		if stmt.Status == v1beta1.Status(vex.StatusAffected) {
+			stillAffected++
+		}
+	}
+	assert.Equal(t, affectedBefore, stillAffected)
+
 	require.NoError(t, a.StoreVEX(ctx, cveManifest, emptyFiltered, false))
 
 	vexContainer, err = a.StorageClient.OpenVulnerabilityExchangeContainers(a.Namespace).Get(context.Background(), cveManifest.Name, metav1.GetOptions{})

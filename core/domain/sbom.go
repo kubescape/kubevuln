@@ -9,6 +9,8 @@ const (
 	// installed sizes are stripped. It belongs to the payload, not the image.
 	APKOwnershipAnnotation  = "kubescape.io/apk-ownership"
 	APKOwnershipSizeChecked = "size-checked-v1"
+	// APKOwnershipUnknown marks an adaptive report that could not verify APK ownership.
+	APKOwnershipUnknown = "unknown"
 
 	StatusReasonAnnotationKey       = "kubescape.io/status-reason"
 	MaxImageSizeAnnotationKey       = "kubescape.io/max-image-size"
@@ -32,6 +34,9 @@ const (
 
 // SBOM contains an syft SBOM in JSON format with some metadata
 type SBOM struct {
+	// Runtime scans use the original image for ownership checks only.
+	// Never persist it with the filtered document.
+	FullInventory      *SBOM `json:"-"`
 	Content            *v1beta1.SyftDocument
 	Annotations        map[string]string
 	Labels             map[string]string

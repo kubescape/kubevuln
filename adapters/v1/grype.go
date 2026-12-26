@@ -32,6 +32,7 @@ import (
 	"github.com/anchore/grype/grype/presenter/models"
 	"github.com/anchore/grype/grype/vulnerability"
 	syftPkg "github.com/anchore/syft/syft/pkg"
+	syftSBOM "github.com/anchore/syft/syft/sbom"
 	"github.com/anchore/syft/syft/source"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -583,21 +584,13 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 	if err != nil {
 		return domain.CVEManifest{}, err
 	}
-	// Runtime filtering can drop an entire OS package, including its file list.
-	_, filtered := sbom.Annotations[helpersv1.InstanceIDMetadataKey]
-	if g.matchingMode == config.CVEMatchingAdaptive && useDefaultMatchers && !filtered {
-		// A trusted vendor's feed covers what its OS packages installed. A binary no
-		// OS package owns (a Node.js or Go binary copied into /usr/local/bin, a JDK
-		// unpacked from a tarball) is in no vendor feed, and only the stock matcher's
-		// CPE matching can find its vulnerabilities, as it does with grype's CLI
-		// defaults. Owned binaries stay without CPE matching.
-		relationships := s.Relationships
-		// A surviving APK file relationship cannot rule out a truncated
-		// package record. Older producers did not check against image sizes.
-		if sbom.Imported() || sbom.Annotations[domain.APKOwnershipAnnotation] != domain.APKOwnershipSizeChecked {
-			relationships = nil
-		}
-		if unowned := unownedBinaries(s.Artifacts.Packages, relationships, packages); len(unowned) > 0 {
+	unknownAPK := false
+	if g.matchingMode == config.CVEMatchingAdaptive && useDefaultMatchers {
+		// Only binaries present in this scan are eligible for the extra
+		// pass. Decide ownership against the whole image in both scans.
+		var unowned []pkg.Package
+		unowned, unknownAPK = adaptiveBinaries(sbom, s, packages)
+		if len(unowned) > 0 {
 			cpeMatcher := grype.VulnerabilityMatcher{
 				VulnerabilityProvider: store,
 				Matchers:              []match.Matcher{stock.NewStockMatcher(stock.MatcherConfig{UseCPEs: true})},
@@ -661,6 +654,9 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 	// when adaptive mode actually downgraded this scan to a trusted vendor's
 	// feed, flag the matched vendor distro as well.
 	annotations[CVEMatchingModeMetadataKey] = string(g.matchingMode)
+	if unknownAPK {
+		annotations[domain.APKOwnershipAnnotation] = domain.APKOwnershipUnknown
+	}
 	if g.matchingMode == config.CVEMatchingAdaptive && useDefaultMatchers && dist != nil {
 		annotations[VendorTrustedMatchMetadataKey] = dist.Type.String()
 	}
@@ -678,6 +674,37 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 		Labels:             maps.Clone(sbom.Labels),
 		Content:            vulnerabilityResults,
 	}, nil
+}
+
+// Runtime filtering can remove a package and all evidence of its files.
+// A retained binary still needs the same ownership decision as in the full
+// image. A stored subset without its original inventory cannot make it.
+func adaptiveBinaries(input domain.SBOM, inventory *syftSBOM.SBOM, candidates []pkg.Package) ([]pkg.Package, bool) {
+	if _, filtered := input.Annotations[helpersv1.InstanceIDMetadataKey]; filtered {
+		if input.FullInventory == nil || input.FullInventory.Content == nil ||
+			!slices.ContainsFunc(candidates, func(p pkg.Package) bool { return p.Type == syftPkg.BinaryPkg }) {
+			return nil, false
+		}
+		input = *input.FullInventory
+		if _, subset := input.Annotations[helpersv1.InstanceIDMetadataKey]; subset {
+			return nil, false
+		}
+		full, err := domainToSyft(*input.Content)
+		if err != nil {
+			return nil, false
+		}
+		inventory = full
+	}
+	// Older producers and imports cannot attest to the APK records before
+	// stripping. Remember this gap on the report for cache and VEX updates.
+	if input.Imported() || input.Annotations[domain.APKOwnershipAnnotation] != domain.APKOwnershipSizeChecked {
+		for _, p := range input.Content.Artifacts {
+			if p.Type == string(syftPkg.ApkPkg) {
+				return nil, true
+			}
+		}
+	}
+	return unownedBinaries(inventory.Artifacts.Packages, inventory.Relationships, candidates), false
 }
 
 // resolveUseDefaultMatchers decides, for a single scan, whether to use Grype's

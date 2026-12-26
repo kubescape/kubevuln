@@ -70,3 +70,28 @@ func TestAPKOwnershipFollowsInventory(t *testing.T) {
 	scan.Annotations = nil
 	save(scan, "")
 }
+
+func TestAPKOwnershipRefreshInvalidatesCachedReport(t *testing.T) {
+	ctx := t.Context()
+	store := NewFakeAPIServerStorage("kubescape")
+	inventory := domain.SBOM{Name: "image", Content: &v1beta1.SyftDocument{}}
+	report := domain.CVEManifest{Name: "image", Content: &v1beta1.GrypeDocument{}, Annotations: map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipUnknown}}
+	check := func(hit bool) {
+		t.Helper()
+		got, err := store.GetCVE(ctx, "image", "", "", "")
+		require.NoError(t, err)
+		require.Equal(t, hit, got.Content != nil)
+	}
+	require.NoError(t, store.StoreSBOM(ctx, inventory, false))
+	require.NoError(t, store.StoreCVE(ctx, report, false))
+	check(true)
+	inventory.Annotations = map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipSizeChecked}
+	require.NoError(t, store.StoreSBOM(ctx, inventory, false))
+	check(false)
+	report.Annotations = inventory.Annotations
+	require.NoError(t, store.StoreCVE(ctx, report, false))
+	check(true)
+	inventory.Annotations = nil
+	require.NoError(t, store.StoreSBOM(ctx, inventory, false))
+	check(false)
+}

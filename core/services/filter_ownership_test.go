@@ -59,4 +59,6 @@ func TestFilterSBOMDoesNotCarryFullInventoryOwnership(t *testing.T) {
 	require.ElementsMatch(t, []string{"apk:busybox", "binary:node"}, names(filtered))
 	require.Contains(t, filtered.Annotations, helpersv1.InstanceIDMetadataKey)
 	require.NotContains(t, filtered.Annotations, domain.APKOwnershipAnnotation)
+	require.NotNil(t, filtered.FullInventory)
+	require.Same(t, input.Content, filtered.FullInventory.Content)
 }

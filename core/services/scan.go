@@ -1307,7 +1307,8 @@ func filterSBOM(sbom domain.SBOM, instanceID instanceidhandler.IInstanceID, wlid
 		return domain.SBOM{}, fmt.Errorf("getting slug from instance id: %w", err)
 	}
 	filteredSBOM := domain.SBOM{
-		Name: name,
+		FullInventory: &sbom,
+		Name:          name,
 		Annotations: map[string]string{
 			helpersv1.CompletionMetadataKey:    completion,
 			helpersv1.ToolVersionMetadataKey:   sbom.SBOMCreatorVersion,
