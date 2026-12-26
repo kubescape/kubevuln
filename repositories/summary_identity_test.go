@@ -61,6 +61,10 @@ func TestSummaryCollisionRoundTrip(t *testing.T) {
 		require.Equal(t, helpersv1.UnsupportedSchema, stub.Annotations[helpersv1.StatusMetadataKey])
 		require.NoError(t, store.StoreCVESummary(b, domain.CVEManifest{Name: "two"}, domain.CVEManifest{Name: "two-runtime"}, true))
 		for i, ctx := range []context.Context{a, b} {
+			// An incomplete exception lookup must preserve both the legacy and alternate reports.
+			err := store.StoreCVESummary(ctx, domain.CVEManifest{Name: "partial", CreateOnly: true}, domain.CVEManifest{}, false)
+			require.ErrorIs(t, err, domain.ErrExceptionsDegraded)
+
 			got, err := store.GetCVESummary(ctx)
 			require.NoError(t, err)
 			require.NotNil(t, got)

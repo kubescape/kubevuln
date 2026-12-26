@@ -1044,14 +1044,15 @@ func (a *APIServerStore) GetCVE(ctx context.Context, name, SBOMCreatorVersion, C
 	logger.L().Debug("got CVE manifest from storage",
 		helpers.String("name", name))
 	return domain.CVEManifest{
-		Name:               name,
-		ReportCreatedAt:    manifest.Spec.Metadata.Report.CreatedAt.Time,
-		Annotations:        manifest.Annotations,
-		Labels:             manifest.Labels,
-		SBOMCreatorVersion: SBOMCreatorVersion,
-		CVEScannerVersion:  CVEScannerVersion,
-		CVEDBVersion:       CVEDBVersion,
-		Content:            &manifest.Spec.Payload,
+		Name:                  name,
+		CachedResourceVersion: manifest.ResourceVersion,
+		ReportCreatedAt:       manifest.Spec.Metadata.Report.CreatedAt.Time,
+		Annotations:           manifest.Annotations,
+		Labels:                manifest.Labels,
+		SBOMCreatorVersion:    SBOMCreatorVersion,
+		CVEScannerVersion:     CVEScannerVersion,
+		CVEDBVersion:          CVEDBVersion,
+		Content:               &manifest.Spec.Payload,
 	}, nil
 }
 func (a *APIServerStore) GetCVESummary(ctx context.Context) (*v1beta1.VulnerabilityManifestSummary, error) {
@@ -1149,6 +1150,30 @@ func (a *APIServerStore) StoreCVE(ctx context.Context, cve domain.CVEManifest, w
 	}
 	if cve.Content != nil {
 		manifest.Spec.Payload = *cve.Content
+	}
+	if cve.CreateOnly {
+		// Create atomically so a concurrent successful scan cannot be overwritten.
+		_, err := a.StorageClient.VulnerabilityManifests(a.Namespace).Create(ctx, &manifest, metav1.CreateOptions{})
+		if errors.IsAlreadyExists(err) {
+			return fmt.Errorf("preserving %q after incomplete exception lookup: %w", manifest.Name, domain.ErrExceptionsDegraded)
+		}
+		return err
+	}
+	if cve.CachedResourceVersion != "" {
+		// Retrying createOrUpdate with a newer resourceVersion would apply
+		// the old payload to a different scan. Let the caller re-evaluate it.
+		store := a.StorageClient.VulnerabilityManifests(a.Namespace)
+		current, err := store.Get(ctx, cve.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.ResourceVersion != cve.CachedResourceVersion {
+			return errors.NewConflict(v1beta1.Resource("vulnerabilitymanifests"), cve.Name, fmt.Errorf("cached scan superseded"))
+		}
+		current.Annotations = mergeInventoryAnnotations(current.Annotations, manifest.Annotations, true)
+		current.Spec.Payload = manifest.Spec.Payload
+		_, err = store.Update(ctx, current, metav1.UpdateOptions{})
+		return err
 	}
 	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifests(a.Namespace),
 		"CVE manifest", cve.Name, &manifest, metav1.GetOptions{ResourceVersion: resourceVersionMetadata},
@@ -1454,9 +1479,20 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 			Vulnerabilities: parseVulnerabilitiesComponents(cve, cvep, a.Namespace, withRelevancy),
 		},
 	}
-	return a.writeSummary(ctx, workloadNamespace,
-		"CVE summary manifest", &manifest, metav1.GetOptions{ResourceVersion: resourceVersionMetadata},
+	protect := cve.CreateOnly || cvep.CreateOnly
+	opts := metav1.GetOptions{ResourceVersion: resourceVersionMetadata}
+	if protect {
+		// Distinguish a status-only stub from a report, including a report
+		// with zero findings. Check the full object again on every conflict.
+		opts = metav1.GetOptions{}
+	}
+	var preserved bool
+	err = a.writeSummary(ctx, workloadNamespace, "CVE summary manifest", &manifest, opts,
 		func(existing *v1beta1.VulnerabilityManifestSummary) bool {
+			if protect && summaryHasVulnerabilityData(existing) {
+				preserved = true
+				return false
+			}
 			storedTimestamp, storedOK := existing.Annotations[timestampMetadataKey]
 			incomingTimestamp, incomingOK := manifest.Annotations[timestampMetadataKey]
 			if storedOK && incomingOK {
@@ -1475,6 +1511,10 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 			return true
 		},
 		helpers.String("relevant", strconv.FormatBool(withRelevancy)))
+	if preserved {
+		return fmt.Errorf("preserving %q after incomplete exception lookup: %w", manifest.Name, domain.ErrExceptionsDegraded)
+	}
+	return err
 }
 
 // mergeSummaryLabels is mergeMaps for the labels of a summary. The labels of a workload leave its

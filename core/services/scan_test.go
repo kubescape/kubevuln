@@ -945,6 +945,7 @@ func TestScanService_ScanCP_FilteredStoreTooLargeKeepsImageScannable(t *testing.
 	assert.Equal(t, ReasonResultTooLarge, scanErr.Reason)
 	assert.Equal(t, 1, cveRepo.fullStores)
 	assert.Equal(t, 2, cveRepo.storeCalls)
+	assert.Equal(t, 1, cveRepo.summaryCalls, "publish the stored image when relevancy storage fails")
 	firstPassMatches := scanner.scanCalls
 
 	// second pass: no image-wide marker, so the workload is scanned again rather than skipped
@@ -1053,6 +1054,34 @@ func TestScanService_RememberOversizedCVE_OnlyTagsManifestStore(t *testing.T) {
 	assert.False(t, remembered("image-b", "v2"))
 }
 
+func TestReconcileCachedCVERechecksSupersededManifest(t *testing.T) {
+	repo := repositories.NewFakeAPIServerStorage("kubescape")
+	s, _, _, _, ctx := newScanCVETestService(t, &recordingPlatform{}, repo, nil)
+	store := repo.StorageClient.VulnerabilityManifests("kubescape")
+	original := &v1beta1.VulnerabilityManifest{ObjectMeta: metav1.ObjectMeta{
+		Name: "image", ResourceVersion: "1", Annotations: map[string]string{incompleteExceptions: "true"},
+	}}
+	_, err := store.Create(ctx, original, metav1.CreateOptions{})
+	require.NoError(t, err)
+	cached, err := repo.GetCVE(ctx, "image", "", "", "")
+	require.NoError(t, err)
+	require.NotNil(t, cached.Content)
+
+	// A second scan commits a newer result while the first confirms its exceptions.
+	newer := original.DeepCopy()
+	newer.ResourceVersion = "2"
+	newer.Spec.Payload.Matches = []v1beta1.Match{matchForTest("CVE-B")}
+	_, err = store.Update(ctx, newer, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, filtered, _, _, err := s.reconcileCachedCVE(ctx, cached, "image", false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"CVE-B"}, matchIDs(filtered.Content.Matches))
+	got, err := store.Get(ctx, "image", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, newer.Spec, got.Spec)
+	require.Equal(t, "false", got.Annotations[incompleteExceptions])
+}
+
 // TestScanService_ReconcileCachedCVE_StoreTooLargeStaysRetryable covers the call site, not just
 // the helper: a 413 while rewriting an already-stored cached manifest must not mark the image as
 // unscannable, otherwise the skip at the top of ScanCP would keep a removed exception from ever
@@ -1070,7 +1099,7 @@ func TestScanService_ReconcileCachedCVE_StoreTooLargeStaysRetryable(t *testing.T
 		},
 	}
 
-	_, _, _, err := s.reconcileCachedCVE(ctx, cve, "imageSlug", true)
+	_, _, _, _, err := s.reconcileCachedCVE(ctx, cve, "imageSlug", true)
 	require.Error(t, err)
 	assert.True(t, isResultTooLargeError(err), "the 413 must still be reported to the caller")
 
@@ -2963,6 +2992,8 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			deletedException  bool
 			missingRelevancy  bool
 			outdatedRelevancy bool
+			runtimeSuppressed bool
+			runtimeWriteErr   error
 			exceptionErr      error
 		}{
 			{name: "upgraded image"},
@@ -2970,11 +3001,15 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			{name: "zero findings", zeroFindings: true},
 			{name: "unchanged exception", suppressed: true},
 			{name: "same image preserves relevancy", sameImage: true},
+			{name: "runtime exception no longer applies", sameImage: true, runtimeSuppressed: true},
+			{name: "runtime write fails", sameImage: true, runtimeSuppressed: true, runtimeWriteErr: errors.New("runtime update rejected")},
+			{name: "degraded lookup retains runtime exception", sameImage: true, runtimeSuppressed: true, suppressed: true, exceptionErr: domain.ErrExceptionsDegraded},
 			{name: "same image missing relevancy", sameImage: true, missingRelevancy: true},
 			{name: "same image outdated relevancy", sameImage: true, outdatedRelevancy: true},
 			{name: "changed exceptions invalidate relevancy", sameImage: true, suppressed: true, deletedException: true},
 			{name: "failed exceptions preserve stored counts", suppressed: true, exceptionErr: errors.New("exception lookup failed")},
 			{name: "degraded exceptions preserve stored counts", suppressed: true, exceptionErr: domain.ErrExceptionsDegraded},
+			{name: "degraded exceptions refresh unchanged complete image", exceptionErr: domain.ErrExceptionsDegraded},
 			{name: "degraded exceptions preserve same-image relevancy", sameImage: true, suppressed: true, exceptionErr: domain.ErrExceptionsDegraded},
 		} {
 			t.Run(flow+"/"+tc.name, func(t *testing.T) {
@@ -3007,6 +3042,13 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				relevant := current
 				relevant.Name = "runtime-findings"
 				relevant.Content = &v1beta1.GrypeDocument{Matches: []v1beta1.Match{high}}
+				if tc.runtimeSuppressed {
+					// Another workload refreshed the image cache. The runtime
+					// report still reflects an older exception for CVE-B.
+					ignored := ignoredMatchForTest("CVE-B")
+					ignored.Match = high
+					relevant.Content = &v1beta1.GrypeDocument{IgnoredMatches: []v1beta1.IgnoredMatch{ignored}}
+				}
 				if tc.outdatedRelevancy {
 					relevant.CVEDBVersion = "old-db"
 				}
@@ -3033,11 +3075,18 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				cached, err := repo.GetCVE(ctx, current.Name, sbomVer, cveVer, dbVer)
 				require.NoError(t, err)
 				require.NotNil(t, cached.Content)
+				scan := s.ScanCVE
 				if flow == "ScanRegistry" {
-					require.NoError(t, s.ScanRegistry(ctx))
-				} else {
-					require.NoError(t, s.ScanCVE(ctx))
+					scan = s.ScanRegistry
 				}
+				if tc.runtimeWriteErr != nil {
+					failing := &failingResultRepository{CVERepository: counting, manifestErr: tc.runtimeWriteErr, onlyRelevant: true}
+					s.cveRepository = failing
+					require.ErrorIs(t, scan(ctx), tc.runtimeWriteErr)
+					assert.Zero(t, failing.summaryCalls, "must not publish counts for an unsaved runtime report")
+					return
+				}
+				require.NoError(t, scan(ctx))
 				summary, err := repo.GetCVESummary(ctx)
 				require.NoError(t, err)
 				require.NotNil(t, summary)
@@ -3061,20 +3110,46 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				assert.Equal(t, wantHigh, summary.Spec.Severities.High.All)
 				assert.Equal(t, wantCritical, summary.Spec.Severities.Critical.All)
 				if tc.sameImage && !tc.missingRelevancy && !tc.outdatedRelevancy && !tc.deletedException {
-					assert.Equal(t, int64(1), summary.Spec.Severities.High.Relevant)
+					wantRelevant := int64(1)
+					if tc.runtimeSuppressed && tc.exceptionErr != nil {
+						wantRelevant = 0
+					}
+					assert.Equal(t, wantRelevant, summary.Spec.Severities.High.Relevant)
 					relevantRef := summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj
 					assert.Equal(t, relevant.Name, relevantRef.Name)
 					assert.Equal(t, "custom-storage", relevantRef.Namespace)
+					runtimeReport, err := repo.StorageClient.VulnerabilityManifests(relevantRef.Namespace).Get(ctx, relevantRef.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					assert.True(t, runtimeReport.Spec.Metadata.WithRelevancy)
+					assert.Equal(t, relevant.ReportCreatedAt, runtimeReport.Spec.Metadata.Report.CreatedAt.Time)
+					// This runtime fixture contains only one high finding.
+					assert.Equal(t, summary.Spec.Severities.High.Relevant, int64(len(runtimeReport.Spec.Payload.Matches)))
+					assert.Len(t, runtimeReport.Spec.Payload.IgnoredMatches, 1-int(wantRelevant))
 				} else {
 					assert.Empty(t, summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name)
 					assert.Zero(t, summary.Spec.Severities.High.Relevant)
 				}
-				if !tc.deletedException {
+				if tc.runtimeSuppressed && tc.exceptionErr == nil {
+					assert.Equal(t, 1, counting.storeCVECalls, "only the stale runtime report needs updating")
+				} else if !tc.deletedException {
 					assert.Zero(t, counting.storeCVECalls, "refreshing a summary must not rewrite an unchanged manifest")
 				}
 				require.Len(t, platform.submitted, 1)
 				if tc.suppressed {
 					assert.Contains(t, matchIDs(platform.submitted[0].Content.Matches), "CVE-A", "backend still receives unfiltered findings")
+				}
+				if tc.runtimeSuppressed && tc.exceptionErr == nil {
+					// A degraded retry must preserve both the report and its counts.
+					platform.getExceptionsErr = domain.ErrExceptionsDegraded
+					require.NoError(t, scan(ctx))
+					after, err := repo.GetCVESummary(ctx)
+					require.NoError(t, err)
+					require.NotNil(t, after)
+					require.Equal(t, int64(1), after.Spec.Severities.High.Relevant)
+					runtimeReport, err := repo.GetCVE(ctx, relevant.Name, sbomVer, cveVer, dbVer)
+					require.NoError(t, err)
+					require.Empty(t, runtimeReport.Content.IgnoredMatches)
+					assert.Equal(t, []string{"CVE-B"}, matchIDs(runtimeReport.Content.Matches))
 				}
 			})
 		}
@@ -4761,4 +4836,204 @@ func TestScanService_ScanCPReusesExternalVEXSnapshot(t *testing.T) {
 	require.Equal(t, scanner.paths[0], scanner.paths[1], "both scans must receive the same staged file")
 	_, err = os.Stat(scanner.paths[0])
 	require.ErrorIs(t, err, os.ErrNotExist, "staged VEX files are cleaned after both scans")
+}
+
+type adaptiveTestScanner struct {
+	summaryTestScanner
+	failRelevant bool
+}
+
+func (s *adaptiveTestScanner) ScanSBOM(ctx context.Context, sbom domain.SBOM) (domain.CVEManifest, error) {
+	if s.failRelevant && len(s.names) > 0 {
+		return domain.CVEManifest{}, domain.ErrMockError
+	}
+	cve, err := s.summaryTestScanner.ScanSBOM(ctx, sbom)
+	// The API server checks this annotation when reading a cached manifest.
+	cve.Annotations[helpersv1.ToolVersionMetadataKey] = sbom.SBOMCreatorVersion
+	return cve, err
+}
+
+func (*adaptiveTestScanner) Version() string { return "grype-vendors-new-matching-adaptive" }
+
+// Simulate a concurrent scan applying the exception between the first
+// cache read and the update. Only the initial read sees a stale version.
+type staleImageRead struct {
+	ports.CVERepository
+	staleRead bool
+}
+
+func (r *staleImageRead) GetCVE(ctx context.Context, name, sbom, scanner, db string) (domain.CVEManifest, error) {
+	cve, err := r.CVERepository.GetCVE(ctx, name, sbom, scanner, db)
+	if !r.staleRead && err == nil && cve.Content != nil {
+		r.staleRead = true
+		cve.CachedResourceVersion = "superseded"
+		cve.Content = v1.RestoreSuppressedMatches(cve.Content)
+	}
+	return cve, err
+}
+
+func TestAdaptiveVersionMissPreservesSuppressedReport(t *testing.T) {
+	for _, scenario := range []string{
+		"image", "workload", "first workload scan", "cached image only", "status stub", "relevancy failure", "relevancy failure after conflict",
+		"existing summary only", "image retry", "registry retry", "partial suppression retry", "complete cache retry", "complete rescan", "changing exceptions",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			platform := &recordingPlatform{getExceptionsErr: domain.ErrExceptionsDegraded}
+			repo := repositories.NewFakeAPIServerStorage("custom-storage")
+			scanner := &adaptiveTestScanner{}
+			s, sbomVer, _, dbVer, ctx := newScanCVETestService(t, platform, repo, scanner)
+			workload := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
+			scan := s.ScanCVE
+			switch scenario {
+			case "registry retry":
+				scan = s.ScanRegistry
+			case "partial suppression retry", "complete cache retry", "complete rescan":
+				platform.exceptions = exceptionPolicyForTest("CVE-B")
+				platform.exceptions[0].Attributes = map[string]interface{}{"sourceKind": "SecurityException"}
+			case "image", "image retry":
+			default:
+				const imageTag = "k8s.gcr.io/kube-proxy:v1.24.3"
+				instanceID, err := instanceidhandlerv1.GenerateInstanceIDFromString("apiVersion-apps/v1/namespace-kube-system/kind-DaemonSet/name-kube-proxy/containerName-kube-proxy")
+				require.NoError(t, err)
+				workload.ImageSlug, err = names.ImageInfoToSlug(tools.NormalizeReference(imageTag), workload.ImageHash)
+				require.NoError(t, err)
+				workload.Args = map[string]interface{}{domain.ArgsName: "profile", domain.ArgsNamespace: "kube-system"}
+				s.relevancyProvider = stubRelevancyProvider{scans: []ports.ContainerRelevancyScan{{
+					Wlid: workload.Wlid, ImageTag: imageTag, ImageID: workload.ImageHash,
+					ContainerName: workload.ContainerName, InstanceID: instanceID,
+					RelevantFiles: mapset.NewSet[string](), Labels: map[string]string{}, Completion: helpersv1.Full,
+				}}}
+				scan = s.ScanCP
+			}
+			ctx = addTimestamp(enrichContext(ctx, workload, s.Version()))
+			switch scenario {
+			case "relevancy failure after conflict":
+				platform.getExceptionsErr = nil
+				platform.exceptions = exceptionPolicyForTest("CVE-A")
+				platform.exceptions[0].Attributes = map[string]interface{}{"sourceKind": "SecurityException"}
+				require.NoError(t, scan(ctx))
+				before, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, before)
+				require.NotEmpty(t, before.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name)
+				require.Equal(t, int64(1), before.Spec.Severities.High.Relevant)
+				stale := &staleImageRead{CVERepository: repo}
+				s.cveRepository = stale
+				scanner.failRelevant = true
+				require.ErrorIs(t, scan(ctx), domain.ErrMockError)
+				require.True(t, stale.staleRead)
+				after, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, after)
+				require.Equal(t, before.Spec, after.Spec)
+				return
+			case "relevancy failure":
+				scanner.failRelevant = true
+				platform.getExceptionsErr = nil
+				require.ErrorIs(t, scan(ctx), domain.ErrMockError)
+				summary, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, summary)
+				require.Equal(t, workload.ImageSlug, summary.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name)
+				require.Empty(t, summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name)
+				return
+			case "first workload scan", "cached image only", "status stub", "changing exceptions":
+				if scenario == "changing exceptions" {
+					// A second lookup in the same scan would drop the suppression from the runtime result.
+					s.platform = &sequentialExceptionsPlatform{exceptions: []domain.CVEExceptions{exceptionPolicyForTest("CVE-A"), {}}}
+				}
+				expectedScans := 2
+				if scenario == "cached image only" {
+					require.NoError(t, repo.StoreCVE(ctx, domain.CVEManifest{
+						Name: workload.ImageSlug, ReportCreatedAt: reportTimeForTest(),
+						SBOMCreatorVersion: sbomVer, CVEScannerVersion: s.cveCacheVersion(), CVEDBVersion: dbVer,
+						Annotations: map[string]string{helpersv1.ToolVersionMetadataKey: sbomVer},
+						Content:     &v1beta1.GrypeDocument{},
+					}, false))
+					expectedScans = 1
+				}
+				if scenario == "status stub" {
+					require.NoError(t, repo.StoreCVESummaryStub(ctx, helpersv1.UnsupportedSchema))
+				}
+				require.NoError(t, scan(ctx))
+				require.Len(t, scanner.names, expectedScans)
+				summary, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, summary)
+				require.NotEqual(t, helpersv1.UnsupportedSchema, summary.Annotations[helpersv1.StatusMetadataKey])
+				refs := summary.Spec.Vulnerabilities
+				require.Equal(t, workload.ImageSlug, refs.ImageVulnerabilitiesObj.Name)
+				require.NotEmpty(t, refs.WorkloadVulnerabilitiesObj.Name)
+				for _, name := range []string{refs.ImageVulnerabilitiesObj.Name, refs.WorkloadVulnerabilitiesObj.Name} {
+					manifest, err := repo.StorageClient.VulnerabilityManifests("custom-storage").Get(ctx, name, metav1.GetOptions{})
+					require.NoError(t, err)
+					if scenario == "changing exceptions" {
+						ignored := manifest.Spec.Payload.IgnoredMatches
+						require.Len(t, ignored, 1, "both manifests must use the same exceptions")
+						require.Equal(t, "CVE-A", ignored[0].Vulnerability.ID)
+					}
+				}
+				return
+			}
+			const oldVersion = "grype-vendors-old-matching-adaptive"
+			old := domain.CVEManifest{
+				Name: workload.ImageSlug, ReportCreatedAt: reportTimeForTest(),
+				SBOMCreatorVersion: sbomVer, CVEScannerVersion: oldVersion, CVEDBVersion: dbVer,
+				Annotations: map[string]string{helpersv1.ToolVersionMetadataKey: sbomVer},
+				Content:     &v1beta1.GrypeDocument{IgnoredMatches: []v1beta1.IgnoredMatch{ignoredMatchForTest("CVE-A")}},
+			}
+			if scenario == "image" || scenario == "workload" {
+				require.NoError(t, repo.StoreCVE(ctx, old, false))
+			}
+			require.NoError(t, repo.StoreCVESummary(ctx, old, domain.CVEManifest{}, false))
+			before, err := repo.GetCVESummary(ctx)
+			require.NoError(t, err)
+			require.NotNil(t, before)
+
+			err = scan(ctx)
+			assert.Error(t, err)
+			require.Contains(t, scanner.names, old.Name, "version miss must rescan")
+			after, err := repo.GetCVESummary(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+			if scenario != "image" && scenario != "workload" {
+				if scenario == "complete cache retry" || scenario == "complete rescan" {
+					platform.getExceptionsErr = nil
+					if scenario == "complete rescan" {
+						// A new scan does not inherit the previous manifest's annotations.
+						fresh, err := scanner.ScanSBOM(ctx, domain.SBOM{Name: old.Name, SBOMCreatorVersion: sbomVer, Annotations: map[string]string{}})
+						require.NoError(t, err)
+						require.NoError(t, s.storeFilteredCVE(ctx, fresh, old.Name))
+					} else {
+						require.NoError(t, scan(ctx))
+						require.Len(t, scanner.names, 1)
+					}
+					stored, err := repo.StorageClient.VulnerabilityManifests("custom-storage").Get(ctx, old.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					require.NotEqual(t, "true", stored.Annotations[incompleteExceptions])
+					require.Len(t, stored.Spec.Payload.IgnoredMatches, 1)
+					require.Equal(t, "CVE-B", stored.Spec.Payload.IgnoredMatches[0].Vulnerability.ID)
+					return
+				}
+				if scenario == "partial suppression retry" {
+					cached, err := repo.GetCVE(ctx, old.Name, sbomVer, s.cveCacheVersion(), dbVer)
+					require.NoError(t, err)
+					require.NotNil(t, cached.Content)
+					require.Len(t, cached.Content.IgnoredMatches, 1)
+					require.Equal(t, "CVE-B", cached.Content.IgnoredMatches[0].Vulnerability.ID)
+				}
+				platform.exceptions = nil
+				require.ErrorIs(t, scan(ctx), domain.ErrExceptionsDegraded)
+				assert.NotContains(t, scanner.names[1:], old.Name, "retry should use the cached image")
+				retried, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, before, retried)
+				return
+			}
+			stored, err := repo.GetCVE(ctx, old.Name, sbomVer, oldVersion, dbVer)
+			require.NoError(t, err)
+			require.NotNil(t, stored.Content)
+			assert.Equal(t, old.Content.IgnoredMatches, stored.Content.IgnoredMatches)
+		})
+	}
 }
