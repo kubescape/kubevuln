@@ -8,6 +8,7 @@ import (
 	"github.com/kubescape/kubevuln/core/domain"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestImportedSBOMStoragePreservesProducerAndRequiresPolicyCheck(t *testing.T) {
@@ -46,8 +47,26 @@ func TestImportedCVEDoesNotBypassTrustRevalidation(t *testing.T) {
 }
 
 func TestAPKOwnershipFollowsInventory(t *testing.T) {
-	annotations := map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipComplete}
-	require.Equal(t, annotations, mergeInventoryAnnotations(annotations, nil, false))
-	require.NotContains(t, mergeInventoryAnnotations(annotations, nil, true), domain.APKOwnershipAnnotation)
-	require.Equal(t, domain.APKOwnershipComplete, annotations[domain.APKOwnershipAnnotation])
+	ctx := t.Context()
+	store := NewFakeAPIServerStorage("kubescape")
+	scan := domain.SBOM{Name: "example", Status: helpersv1.Learning, Content: &v1beta1.SyftDocument{}}
+	save := func(scan domain.SBOM, expected string) {
+		t.Helper()
+		require.NoError(t, store.StoreSBOM(ctx, scan, false))
+		got, err := store.StorageClient.SBOMSyfts("kubescape").Get(ctx, scan.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, expected, got.Annotations[domain.APKOwnershipAnnotation])
+	}
+	save(scan, "")
+	scan.Annotations = map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipSizeChecked}
+	status := scan
+	status.Content = nil
+	status.Status = helpersv1.TooLarge
+	save(status, "")
+	require.Equal(t, domain.APKOwnershipSizeChecked, scan.Annotations[domain.APKOwnershipAnnotation])
+	save(scan, domain.APKOwnershipSizeChecked)
+	status.Annotations = nil
+	save(status, domain.APKOwnershipSizeChecked)
+	scan.Annotations = nil
+	save(scan, "")
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -191,20 +192,18 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInStrippedSBOM(t *testing.T)
 					}
 				}
 			}
-			complete := completeAPKInventory(s.Artifacts.Packages, s.Relationships, true)
 			v1beta1.StripSBOM(&s)
 			doc, err := syftmeta.ToDomain(s)
 			require.NoError(t, err)
 			stripped := domain.SBOM{Name: "stripped", Content: doc}
-			assert.Equal(t, tc.want, scanIDs(t, config.CVEMatchingAdaptive, stripped), "legacy producers need file evidence for every APK")
-			if complete {
-				stripped.Annotations = map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipComplete}
+			assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped), "legacy relationships cannot establish that the original record was complete")
+			if len(tc.want) > 0 {
+				stripped.Annotations = map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipSizeChecked}
 			}
 
 			require.Equal(t, found, scanIDs(t, config.CVEMatchingOn, stripped), "precondition: the binary reaches the matchers")
 			assert.Equal(t, tc.want, scanIDs(t, config.CVEMatchingAdaptive, stripped))
 			if len(tc.want) > 0 {
-				require.True(t, complete)
 				stripped.Annotations[domain.SBOMImportSource] = "oci-attestation-v1"
 				assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped), "an import cannot assert local inventory checks")
 				delete(stripped.Annotations, domain.SBOMImportSource)
@@ -229,7 +228,7 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 		"a binary no APK owns is matched by CPE": {
 			files: map[string][]byte{
 				"etc/os-release":       []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
-				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:900000\no:busybox\nF:bin\nR:busybox\n\n"),
+				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:7\no:busybox\nF:bin\nR:busybox\n\n"),
 				"bin/busybox":          []byte("busybox"),
 				"usr/local/bin/node":   node,
 			},
@@ -239,17 +238,26 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 		"an installed APK without file records leaves ownership unknown": {
 			files: map[string][]byte{
 				"etc/os-release": []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
-				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:900000\no:busybox\nF:bin\nR:busybox\n\n" +
+				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:7\no:busybox\nF:bin\nR:busybox\n\n" +
 					"P:vendor-runtime\nV:18.0.0-r0\nA:x86_64\nI:90000\no:vendor-runtime\n\n"),
 				"bin/busybox":  []byte("busybox"),
 				"usr/bin/node": node,
 			},
 			on: found,
 		},
+		"one remaining file cannot account for an installed binary": {
+			files: map[string][]byte{
+				"etc/os-release":       []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
+				"lib/apk/db/installed": []byte("P:vendor-runtime\nV:18.0.0-r0\nA:x86_64\nI:" + strconv.Itoa(len(node)+1) + "\no:vendor-runtime\nF:usr/bin\nR:helper\n\n"),
+				"usr/bin/helper":       []byte("x"),
+				"usr/bin/node":         node,
+			},
+			on: found,
+		},
 		"a zero-size package may legitimately own no files": {
 			files: map[string][]byte{
 				"etc/os-release": []byte("ID=wolfi\nNAME=Wolfi\nVERSION_ID=20230201\n"),
-				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:900000\no:busybox\nF:bin\nR:busybox\n\n" +
+				"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:7\no:busybox\nF:bin\nR:busybox\n\n" +
 					"P:empty\nV:1.0-r0\nA:x86_64\nI:0\no:empty\n\n"),
 				"bin/busybox":        []byte("busybox"),
 				"usr/local/bin/node": node,
@@ -288,6 +296,14 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 			require.NoError(t, err)
 			require.NotNil(t, s.Content)
 
+			if len(tc.adaptive) > 0 {
+				require.Contains(t, s.Annotations, domain.APKOwnershipAnnotation)
+				tooLarge, err := NewSyftAdapter(time.Minute, 512<<20, 1, false, nil).CreateSBOM(t.Context(), "app", "", ref, domain.RegistryOptions{InsecureUseHTTP: true})
+				require.NoError(t, err)
+				require.Equal(t, helpersv1.TooLarge, tooLarge.Status)
+				require.Nil(t, tooLarge.Content)
+				assert.NotContains(t, tooLarge.Annotations, domain.APKOwnershipAnnotation)
+			}
 			require.Equal(t, tc.on, scanIDs(t, config.CVEMatchingOn, s), "precondition: what reaches the matchers")
 			assert.Equal(t, tc.adaptive, scanIDs(t, config.CVEMatchingAdaptive, s))
 		})

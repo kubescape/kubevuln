@@ -239,11 +239,11 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 
 	// Generate SBOM with timeout (reuses the same timeout duration computed above for the
 	// pull, as its own independent window).
-	var syftSBOM *sbom.SBOM
+	var catalog syftmeta.Catalog
 	dl := deadline.New(timeout)
 	// Buffered so the abandoned goroutine below can always publish and exit, even when
 	// nobody is left to receive.
-	generated := make(chan *sbom.SBOM, 1)
+	generated := make(chan syftmeta.Catalog, 1)
 	err = dl.Run(func(stopper <-chan struct{}) error {
 		defer endActiveTempDirUse()
 		defer func(src source.Source) {
@@ -276,7 +276,7 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 		if createErr != nil {
 			return fmt.Errorf("failed to generate SBOM: %w", createErr)
 		}
-		generated <- created
+		generated <- syftmeta.Catalog{Document: created, APKSizeChecked: syftmeta.CheckAPKSizes(src, created)}
 		return nil
 	})
 
@@ -297,7 +297,7 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 	case err == nil:
 		// dl.Run only reports success once the work function returned nil, which it does
 		// after publishing, so this receive cannot block.
-		syftSBOM = <-generated
+		catalog = <-generated
 	default:
 		metrics.RecordScanFallback(ctx, metrics.ComponentSidecar, metrics.FallbackCategorySizeClassification, metrics.FallbackStrategyIncomplete, metrics.FallbackOutcomeClassified)
 		return &pb.CreateSBOMResponse{
@@ -307,7 +307,7 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 		}, nil
 	}
 
-	// Strip the SBOM to reduce size
+	syftSBOM := catalog.Document
 	v1beta1.StripSBOM(syftSBOM)
 
 	// Check in-memory size. This is necessarily a post-hoc check: Syft doesn't expose an
@@ -348,6 +348,7 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 	return &pb.CreateSBOMResponse{
 		Status:           helpersv1.Learning,
 		SbomDocument:     docBytes,
+		ApkSizeChecked:   catalog.APKSizeChecked,
 		SbomSize:         int64(sz),
 		ResolvedPlatform: resolvedPlatform,
 	}, nil

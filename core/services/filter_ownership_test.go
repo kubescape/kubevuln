@@ -42,7 +42,7 @@ func TestFilterSBOMDoesNotCarryFullInventoryOwnership(t *testing.T) {
 	doc, err := syftmeta.ToDomain(s)
 	require.NoError(t, err)
 	input := domain.SBOM{Name: "full", Content: doc, Annotations: map[string]string{
-		domain.APKOwnershipAnnotation: domain.APKOwnershipComplete,
+		domain.APKOwnershipAnnotation: domain.APKOwnershipSizeChecked,
 	}}
 	id, err := instanceidhandlerv1.GenerateInstanceIDFromString("apiVersion-apps/v1/namespace-default/kind-Deployment/name-probe/containerName-probe")
 	require.NoError(t, err)

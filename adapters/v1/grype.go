@@ -592,14 +592,9 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 		// CPE matching can find its vulnerabilities, as it does with grype's CLI
 		// defaults. Owned binaries stay without CPE matching.
 		relationships := s.Relationships
-		// An older producer cannot attest that an APK without files was empty.
-		// Its relationships suffice only if every APK has its own file evidence.
-		inventory := sbom.Annotations[domain.APKOwnershipAnnotation]
-		verified := inventory == domain.APKOwnershipComplete
-		if inventory == "" {
-			verified = completeAPKInventory(s.Artifacts.Packages, relationships, false)
-		}
-		if sbom.Imported() || !verified {
+		// A surviving APK file relationship cannot rule out a truncated
+		// package record. Older producers did not check against image sizes.
+		if sbom.Imported() || sbom.Annotations[domain.APKOwnershipAnnotation] != domain.APKOwnershipSizeChecked {
 			relationships = nil
 		}
 		if unowned := unownedBinaries(s.Artifacts.Packages, relationships, packages); len(unowned) > 0 {

@@ -369,10 +369,10 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 
 	// generate SBOM
 	// use a deadline to prevent the process from hanging for too long
-	var syftSBOM *sbom.SBOM
+	var catalog syftmeta.Catalog
 	// Buffered so a goroutine abandoned by the deadline can always publish and exit, even
 	// when nobody is left to receive.
-	generated := make(chan *sbom.SBOM, 1)
+	generated := make(chan syftmeta.Catalog, 1)
 	// pullSem is already held (see the acquire before syft.GetSource above), covering source
 	// resolution too. Released here, not via a defer at the top of CreateSBOM: this closure can
 	// outlive CreateSBOM's own return (see the comment below), so releasing when CreateSBOM
@@ -414,7 +414,7 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 		if createErr != nil {
 			return fmt.Errorf("failed to generate SBOM: %w", createErr)
 		}
-		generated <- created
+		generated <- syftmeta.Catalog{Document: created, APKSizeChecked: syftmeta.CheckAPKSizes(src, created)}
 		return nil
 	})
 	switch {
@@ -427,7 +427,7 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 	case err == nil:
 		// dl.Run reports success only once the work function returned nil, which it does
 		// after publishing, so this receive cannot block.
-		syftSBOM = <-generated
+		catalog = <-generated
 	default:
 		metrics.RecordScanFallback(ctx, metrics.ComponentInProcess, metrics.FallbackCategorySizeClassification, metrics.FallbackStrategyIncomplete, metrics.FallbackOutcomeClassified)
 		// also mark as incomplete if we failed to extract packages
@@ -435,11 +435,7 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 		return domainSBOM, err
 	}
 
-	// Record ownership while a missing list can still be distinguished
-	// from a package that legitimately installed no files.
-	if completeAPKInventory(syftSBOM.Artifacts.Packages, syftSBOM.Relationships, true) {
-		domainSBOM.Annotations[domain.APKOwnershipAnnotation] = domain.APKOwnershipComplete
-	}
+	syftSBOM := catalog.Document
 	v1beta1.StripSBOM(syftSBOM)
 	// check the size of the SBOM. This is necessarily a post-hoc check: Syft doesn't expose
 	// an incremental/streaming size hook to check maxSBOMSize during cataloging, only once
@@ -479,6 +475,9 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 		return domainSBOM, fmt.Errorf("converting SBOM: %w", err)
 	}
 
+	if catalog.APKSizeChecked {
+		domainSBOM.Annotations[domain.APKOwnershipAnnotation] = domain.APKOwnershipSizeChecked
+	}
 	// return SBOM
 	logger.L().Debug("returning SBOM",
 		helpers.String("imageID", imageID),

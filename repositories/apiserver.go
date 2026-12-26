@@ -2690,7 +2690,7 @@ func (a *APIServerStore) StoreSBOM(ctx context.Context, sbom domain.SBOM, isFilt
 	manifest := v1beta1.SBOMSyft{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        sbom.Name,
-			Annotations: sbom.Annotations,
+			Annotations: maps.Clone(sbom.Annotations),
 			Labels:      sbom.Labels,
 		},
 		Spec: v1beta1.SBOMSyftSpec{
@@ -2709,6 +2709,9 @@ func (a *APIServerStore) StoreSBOM(ctx context.Context, sbom domain.SBOM, isFilt
 
 	if sbom.Content != nil {
 		manifest.Spec.Syft = *sbom.Content
+	} else {
+		// A status change cannot vouch for a previously stored document.
+		delete(manifest.Annotations, domain.APKOwnershipAnnotation)
 	}
 	if manifest.Annotations == nil {
 		manifest.Annotations = map[string]string{}

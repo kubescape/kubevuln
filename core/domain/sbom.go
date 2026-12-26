@@ -7,8 +7,8 @@ import (
 const (
 	// APKOwnershipAnnotation describes the inventory before file lists and
 	// installed sizes are stripped. It belongs to the payload, not the image.
-	APKOwnershipAnnotation = "kubescape.io/apk-ownership"
-	APKOwnershipComplete   = "complete-v1"
+	APKOwnershipAnnotation  = "kubescape.io/apk-ownership"
+	APKOwnershipSizeChecked = "size-checked-v1"
 
 	StatusReasonAnnotationKey       = "kubescape.io/status-reason"
 	MaxImageSizeAnnotationKey       = "kubescape.io/max-image-size"

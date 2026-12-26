@@ -435,13 +435,19 @@ has no file lists at all, no binary is treated as unowned and none is matched
 by CPE. Packages that installed nothing, such as `gpg-pubkey` or `basesystem`,
 need no list.
 
-Stripping an SBOM removes file lists and installed sizes. For an APK-only OS
-inventory, kubevuln checks package-to-file relationships before stripping and
-records `kubescape.io/apk-ownership: complete-v1` when every APK has file
-evidence or installed nothing. Without that annotation, as on older SBOMs,
-each APK needs its own file relationship. A missing APK file list with an
-unknown installed size prevents the extra binary matches. Imported SBOMs
-cannot supply this annotation as proof.
+Stripping an SBOM removes file lists and installed sizes. Before stripping,
+the in-process scanner and sidecar compare each APK's installed size with
+the total size of its recorded files in the image. Only an APK-only OS
+inventory with matching sizes gets `kubescape.io/apk-ownership: size-checked-v1`.
+This catches a package entry that lost one or all of its nonempty file
+records while retaining its installed size. A zero-size APK can have no files.
+The check assumes the recorded size is accurate and cannot detect offsetting
+changes to files or metadata.
+
+A size mismatch, unresolved link or different package size accounting can
+suppress CPE-only findings. Imported APK inventories and older inventories
+without this check also skip the extra pass. Rescan the image to regenerate
+the inventory after upgrading the scanner and sidecar.
 
 A runtime-filtered SBOM may omit entire packages, including the package that
 owns a binary. The adaptive matcher skips the extra binary CPE pass on these
