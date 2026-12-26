@@ -2,6 +2,7 @@ package vexsource
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 
@@ -47,7 +48,7 @@ func (d Document) BatchDocument() (vexbatch.Document, func(), error) {
 		}
 	}
 
-	return vexbatch.Document{Format: format, Path: path}, cleanup, nil
+	return vexbatch.Document{Format: format, Path: path, Digest: fmt.Sprintf("%x", sha256.Sum256(d.Data))}, cleanup, nil
 }
 
 // Fetch retrieves and validates the VEX document from the source.
@@ -71,22 +72,25 @@ func (s Source) Fetch(ctx context.Context, fetcher *safefetch.Fetcher) (Document
 		format = vexbatch.FormatOpenVEX
 	}
 
-	switch format {
+	doc := Document{URL: s.URL, Data: data, Format: format}
+	if err := doc.validate(); err != nil {
+		return Document{}, err
+	}
+	return doc, nil
+}
+
+func (d Document) validate() error {
+	switch d.Format {
 	case vexbatch.FormatOpenVEX:
-		if err := vexvalidate.Validate(data); err != nil {
-			return Document{}, fmt.Errorf("validating OpenVEX source: %w", err)
+		if err := vexvalidate.Validate(d.Data); err != nil {
+			return fmt.Errorf("validating OpenVEX source: %w", err)
 		}
 	case vexbatch.FormatCSAF:
-		if err := vexvalidate.ValidateCSAF(data); err != nil {
-			return Document{}, fmt.Errorf("validating CSAF source: %w", err)
+		if err := vexvalidate.ValidateCSAF(d.Data); err != nil {
+			return fmt.Errorf("validating CSAF source: %w", err)
 		}
 	default:
-		return Document{}, fmt.Errorf("vexsource: unsupported format %q", format)
+		return fmt.Errorf("vexsource: unsupported format %q", d.Format)
 	}
-
-	return Document{
-		URL:    s.URL,
-		Data:   data,
-		Format: format,
-	}, nil
+	return nil
 }

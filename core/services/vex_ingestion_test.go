@@ -2,12 +2,16 @@ package services
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kubescape/kubevuln/adapters"
 	"github.com/kubescape/kubevuln/core/domain"
@@ -17,6 +21,11 @@ import (
 	"github.com/kubescape/kubevuln/internal/vexbatch"
 	"github.com/kubescape/kubevuln/internal/vexsource"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic/fake"
 )
 
 const validExternalOpenVEX = `{
@@ -265,4 +274,49 @@ func scrapeMetrics(t *testing.T, m *metrics.Metrics) string {
 	m.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	require.Equal(t, http.StatusOK, w.Code)
 	return w.Body.String()
+}
+
+func TestScanSBOMWithVEXSubscription(t *testing.T) {
+	scanner := &vexAwareTestScanner{CVEScanner: adapters.NewMockCVEAdapter()}
+	service := NewScanService(nil, nil, scanner, nil, adapters.NewMockPlatform(true, nil), nil, false, false, true, false, false)
+	version := service.cveCacheVersion()
+
+	gvr := schema.GroupVersionResource{Group: "kubescape.io", Version: "v1beta1", Resource: "vexsources"}
+	data := []byte(validExternalOpenVEX)
+	source := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubescape.io/v1beta1", "kind": "VEXSource",
+		"metadata": map[string]any{"namespace": "scanner", "name": "vendor", "generation": int64(1)},
+		"spec":     map[string]any{"format": "openvex", "imageMatch": []any{"docker.io/library/alpine"}},
+		"status": map[string]any{
+			"observedGeneration": int64(1), "ready": true,
+			"validUntil": time.Now().Add(time.Hour).Format(time.RFC3339),
+			"digest":     fmt.Sprintf("%x", sha256.Sum256(data)),
+			"document":   base64.StdEncoding.EncodeToString(data),
+		},
+	}}
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "VEXSourceList"}, source)
+	subscriptions, err := vexsource.NewSubscriptions(client, "scanner")
+	require.NoError(t, err)
+	service.SetVEXSubscriptions(subscriptions)
+	require.NotEqual(t, version, service.cveCacheVersion())
+	scan := func(image string) {
+		t.Helper()
+		ctx := context.WithValue(context.Background(), domain.WorkloadKey{}, domain.ScanCommand{ImageTagNormalized: image})
+		_, err := service.scanSBOM(ctx, domain.SBOM{Name: "image"})
+		require.NoError(t, err)
+	}
+	scan("docker.io/library/alpine:3.17")
+	require.Equal(t, 1, scanner.vexCalls)
+	require.Len(t, scanner.documents, 1)
+	require.Equal(t, "vendor", scanner.documents[0].SourceName)
+	require.NoFileExists(t, scanner.documents[0].Path)
+
+	scan("docker.io/library/busybox:latest")
+	require.Equal(t, 1, scanner.plainCalls)
+	require.NoError(t, client.Resource(gvr).Namespace("scanner").Delete(context.Background(), "vendor", metav1.DeleteOptions{}))
+	scan("docker.io/library/alpine:3.17")
+	require.Equal(t, 2, scanner.plainCalls)
+	require.Equal(t, 1, scanner.vexCalls)
+	service.SetVEXSubscriptions(nil)
+	require.Equal(t, version, service.cveCacheVersion())
 }

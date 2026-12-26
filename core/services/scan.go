@@ -63,6 +63,7 @@ type ScanService struct {
 	storage           bool
 	vexGeneration     bool
 	vexSources        []vexsource.Source
+	vexSubscriptions  *vexsource.Subscriptions
 	vexIngestor       vexsource.Ingestor
 	tooManyRequests   *cache.Cache
 	oversizedCVE      *cache.Cache
@@ -84,6 +85,11 @@ func (s *ScanService) SetMetrics(m *metrics.Metrics) {
 // recorded as K8s Events) until this is called.
 func (s *ScanService) SetEventRecorder(r record.EventRecorder) {
 	s.eventRecorder = r
+}
+
+// SetVEXSubscriptions enables installation-scoped feeds alongside static sources.
+func (s *ScanService) SetVEXSubscriptions(subscriptions *vexsource.Subscriptions) {
+	s.vexSubscriptions = subscriptions
 }
 
 // SetVEXSources configures external VEX feeds for subsequent image scans.
@@ -121,7 +127,7 @@ type vexCapableCVEScanner interface {
 }
 
 func (s *ScanService) hasExternalVEXSources() bool {
-	return len(s.vexSources) > 0
+	return len(s.vexSources) > 0 || s.vexSubscriptions != nil
 }
 
 // cveCacheVersion separates manifests produced with external VEX feeds from ordinary
@@ -134,6 +140,9 @@ func (s *ScanService) cveCacheVersion() string {
 		return version
 	}
 	h := sha256.New()
+	if s.vexSubscriptions != nil {
+		_, _ = h.Write([]byte("vexsources.kubescape.io/v1beta1"))
+	}
 	for _, source := range s.vexSources {
 		sourceURL := strings.TrimSpace(source.URL)
 		format := strings.ToLower(strings.TrimSpace(string(source.Format)))
@@ -152,6 +161,19 @@ func (s *ScanService) ingestExternalVEX(ctx context.Context) *vexsource.Batch {
 		return nil
 	}
 	batch := s.vexIngestor.IngestBatch(ctx, s.vexSources)
+	if s.vexSubscriptions != nil {
+		workload, _ := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
+		image := workload.ImageTagNormalized
+		if image == "" {
+			image = workload.ImageTag
+		}
+		if image == "" && strings.Contains(workload.ImageHash, "@") {
+			image = workload.ImageHash
+		}
+		if err := s.vexSubscriptions.Stage(ctx, image, &batch); err != nil {
+			s.reportExternalVEXError(ctx, err)
+		}
+	}
 	if err := batch.Err(); err != nil {
 		s.reportExternalVEXError(ctx, err)
 	}

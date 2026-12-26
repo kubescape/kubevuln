@@ -505,11 +505,8 @@ func TestIsOwnActionStatement(t *testing.T) {
 	assert.False(t, isOwnActionStatement(upgradeActionStatementPrefix(purl)+"1.30", ""))
 }
 
-// Every ignored match in a manifest came from ApplySecurityExceptions, that being the only
-// thing that writes IgnoredMatches, and Grype is given no VEX documents or ignore rules of
-// its own. A backend-delivered exception policy never goes through buildPolicy, so it
-// carries no sourceKind and its rule carries no SourceKind, which is not grounds for calling
-// the suppression external.
+// A backend policy may only store the vulnerability ID. External VEX also
+// omits the package but carries explicit provenance.
 func TestIgnoredMatchAssessment_AttributesBySource(t *testing.T) {
 	match := v1beta1.Match{
 		Vulnerability: v1beta1.Vulnerability{
@@ -550,8 +547,11 @@ func TestIgnoredMatchAssessment_AttributesBySource(t *testing.T) {
 			want: cloudExceptionImpactStatement,
 		},
 		{
-			// Grype states its own ignore rules against a package, which buildIgnoreRules
-			// never sets. Nothing produces this today; #387 is what would.
+			name:  "external VEX without a package rule",
+			rules: []v1beta1.IgnoreRule{{SourceKind: "ExternalVEX", SourceName: "scanner/vendor@sha256:abc#/statements/0"}},
+			want:  externalIgnoreImpactStatement,
+		},
+		{
 			name:  "not ours",
 			rules: []v1beta1.IgnoreRule{{Vulnerability: "CVE-2021-44228", Package: &v1beta1.IgnoreRulePackage{Name: "tar"}}},
 			want:  externalIgnoreImpactStatement,
@@ -666,4 +666,25 @@ func TestIgnoredMatchAssessment_MultipleExceptions_NoAffected_FirstRuleWins(t *t
 	got := ignoredMatchAssessment(v1beta1.IgnoredMatch{Match: match, AppliedIgnoreRules: rules})
 
 	assert.Equal(t, v1beta1.Justification("first exception's reasoning"), got.justification)
+}
+
+func TestIgnoredMatchAssessment_ExternalVEX(t *testing.T) {
+	rule := v1beta1.IgnoreRule{SourceKind: "ExternalVEX", SourceName: "scanner/vendor@sha256:abc#/statements/0", FixState: "fixed"}
+	assess := func() ignoredVEXAssessment {
+		return ignoredMatchAssessment(v1beta1.IgnoredMatch{AppliedIgnoreRules: []v1beta1.IgnoreRule{rule}})
+	}
+	got := assess()
+	assert.Equal(t, v1beta1.Status(vex.StatusFixed), got.status)
+	assert.Empty(t, got.justification)
+	assert.Empty(t, got.impactStatement)
+	assert.Equal(t, rule.SourceName, got.statusNotes)
+
+	rule.FixState = "not_affected"
+	rule.Justification = "component_not_present"
+	got = assess()
+	assert.Equal(t, v1beta1.Status(vex.StatusNotAffected), got.status)
+	assert.Equal(t, v1beta1.Justification(vex.ComponentNotPresent), got.justification)
+	assert.Equal(t, rule.SourceName, got.statusNotes)
+	rule.Justification = "free text from a CSAF advisory"
+	assert.Empty(t, assess().justification)
 }

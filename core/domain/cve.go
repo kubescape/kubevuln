@@ -7,6 +7,8 @@ import (
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 )
 
+const ExternalVEXSourceKind = "ExternalVEX"
+
 const (
 	CriticalSeverity   = "Critical"
 	HighSeverity       = "High"

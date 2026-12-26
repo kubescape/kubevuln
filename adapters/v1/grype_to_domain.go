@@ -5,6 +5,7 @@ import (
 
 	"github.com/anchore/grype/grype/presenter/models"
 	"github.com/anchore/syft/syft/file"
+	"github.com/kubescape/kubevuln/core/domain"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 )
 
@@ -181,11 +182,18 @@ func grypeToDomainIgnoredMatches(ignoredMatches []models.IgnoredMatch) []v1beta1
 func grypeToDomainIgnoredMatchesAppliedIgnoreRules(appliedIgnoreRules []models.IgnoreRule) []v1beta1.IgnoreRule {
 	var result []v1beta1.IgnoreRule
 	for _, r := range appliedIgnoreRules {
-		result = append(result, v1beta1.IgnoreRule{
+		rule := v1beta1.IgnoreRule{
 			Vulnerability: r.Vulnerability,
 			FixState:      r.FixState,
 			Package:       (*v1beta1.IgnoreRulePackage)(r.Package),
-		})
+		}
+		if r.Namespace == "vex" && r.VexStatus != "" {
+			rule.SourceKind = domain.ExternalVEXSourceKind
+			rule.SourceName = r.Reason
+			rule.FixState = r.VexStatus
+			rule.Justification = r.VexJustification
+		}
+		result = append(result, rule)
 	}
 	return result
 }
