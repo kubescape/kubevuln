@@ -22,6 +22,16 @@ import (
 // scanHostCP consumes node-agent inventory independently of image SBOM creation
 // and cache policy. A new request always scans the snapshot read in this attempt.
 func (s *ScanService) scanHostCP(ctx context.Context, parent domain.ScanCommand, scan ports.ContainerRelevancyScan) error {
+	// Host results are keyed by node, so only the inventory owner's profile
+	// may supply policy and relevant paths for the shared result. Reject other
+	// requests before associating even a failure report with this node.
+	repository, ok := s.sbomRepository.(ports.HostSBOMRepository)
+	if s.storage && ok {
+		namespace, _ := parent.Args[domain.ArgsNamespace].(string)
+		if owner := repository.HostProfileNamespace(); namespace == "" || namespace != owner {
+			return fmt.Errorf("host container profile namespace %q must match storage namespace %q", namespace, owner)
+		}
+	}
 	instanceSlug, err := scan.InstanceID.GetSlug(false)
 	if err != nil {
 		return fmt.Errorf("getting host instance slug: %w", err)
@@ -47,7 +57,6 @@ func (s *ScanService) scanHostCP(ctx context.Context, parent domain.ScanCommand,
 		}
 		return s.hostScanFailure(ctx, scanfailure.ScanFailureSBOMGeneration, scanfailure.ReasonUnexpected, err)
 	}
-	repository, ok := s.sbomRepository.(ports.HostSBOMRepository)
 	if !s.storage || !ok {
 		return failInventory(fmt.Errorf("%w: host inventory storage is not available", domain.ErrHostInventoryUnavailable))
 	}
