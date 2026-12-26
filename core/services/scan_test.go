@@ -37,13 +37,16 @@ import (
 	sev1beta1 "github.com/kubescape/kubevuln/pkg/securityexception/v1beta1"
 	"github.com/kubescape/kubevuln/repositories"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	fakespdxv1beta1 "github.com/kubescape/storage/pkg/generated/clientset/versioned/typed/softwarecomposition/v1beta1/fake"
 	"github.com/kubescape/storage/pkg/registry/file/dynamicpathdetector"
 	"github.com/moby/moby/api/types/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestScanService_GenerateSBOM(t *testing.T) {
@@ -3090,7 +3093,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				summary, err := repo.GetCVESummary(ctx)
 				require.NoError(t, err)
 				require.NotNil(t, summary)
-				assert.Equal(t, "daemonset-kube-proxy-kube-proxy", summary.Name)
+				assert.Equal(t, "daemonset.kube-proxy-kube-proxy-f0b05637a2a0d8e4", summary.Name)
 				assert.Equal(t, "kube-system", summary.Namespace)
 				ref := summary.Spec.Vulnerabilities.ImageVulnerabilitiesObj
 				assert.Equal(t, current.Name, ref.Name)
@@ -3162,14 +3165,23 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 	x := strings.Repeat("a", 62)
 	stored := domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: "a-b", Wlid: "wlid://cluster-minikube/namespace-default/pod-x"}
 	for _, tc := range []struct {
-		name         string
-		stored       domain.ScanCommand
-		wlid         string
-		container    string
-		annotations  bool
-		wantRelevant int64
+		name          string
+		stored        domain.ScanCommand
+		wlid          string
+		container     string
+		annotations   bool
+		rollbackStub  bool
+		rollbackImage string
+		staleRuntime  bool
+		readFailure   bool
+		wantRelevant  int64
 	}{
 		{name: "same workload", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, wantRelevant: 1},
+		{name: "rollback stub at legacy key", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackStub: true, wantRelevant: 1},
+		{name: "rollback image only", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "imageSlug", wantRelevant: 1},
+		{name: "rollback alternate read failure", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "imageSlug", readFailure: true},
+		{name: "rollback stale runtime", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "imageSlug", staleRuntime: true},
+		{name: "rollback different image", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "other"},
 		{name: "same workload, other spelling", stored: stored, wlid: "wlid://cluster-Minikube-2/namespace-default/Pod-X", container: "A-B", annotations: true, wantRelevant: 1},
 		{name: "other workload", stored: stored, wlid: "wlid://cluster-minikube/namespace-default/pod-x-a", container: "b", annotations: true},
 		{name: "other workload with a long name", stored: domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: "a-b", Wlid: "wlid://cluster-minikube/namespace-default/pod-" + x},
@@ -3188,20 +3200,65 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 			}
 			relevant := cve
 			relevant.Name = "runtime"
+			if tc.staleRuntime {
+				relevant.CVEDBVersion = "old-db"
+			}
 			storedCtx := addTimestamp(enrichContext(ctx, tc.stored, s.Version()))
 			require.NoError(t, repo.StoreCVE(storedCtx, cve, false))
 			require.NoError(t, repo.StoreCVE(storedCtx, relevant, true))
 			require.NoError(t, repo.StoreCVESummary(storedCtx, cve, relevant, true))
+			if tc.rollbackStub || tc.rollbackImage != "" {
+				// An older writer only knows the legacy name. It can create
+				// a status-only stub or an image report without runtime data.
+				summaries := repo.StorageClient.VulnerabilityManifestSummaries("default")
+				legacy := &v1beta1.VulnerabilityManifestSummary{
+					ObjectMeta: metav1.ObjectMeta{Name: "pod-x-a-b", Namespace: "default", Annotations: map[string]string{
+						helpersv1.WlidMetadataKey:          tc.stored.Wlid,
+						helpersv1.ContainerNameMetadataKey: tc.stored.ContainerName,
+					}},
+				}
+				if tc.rollbackStub {
+					legacy.Annotations[helpersv1.StatusMetadataKey] = helpersv1.UnsupportedSchema
+				} else {
+					legacy.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name = tc.rollbackImage
+				}
+				_, err := summaries.Create(ctx, legacy, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
 			if !tc.annotations {
 				summary, err := repo.GetCVESummary(storedCtx)
 				require.NoError(t, err)
+				// An old report at the ambiguous legacy key may lack identity.
+				summaries := repo.StorageClient.VulnerabilityManifestSummaries(summary.Namespace)
+				require.NoError(t, summaries.Delete(ctx, summary.Name, metav1.DeleteOptions{}))
+				summary.Name = "pod-x-a-b"
+				summary.ResourceVersion = ""
 				summary.Annotations = nil
-				_, err = repo.StorageClient.VulnerabilityManifestSummaries(summary.Namespace).Update(ctx, summary, metav1.UpdateOptions{})
+				_, err = summaries.Create(ctx, summary, metav1.CreateOptions{})
 				require.NoError(t, err)
 			}
 
 			scanned := domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: tc.container, Wlid: tc.wlid}
 			ctx = addTimestamp(enrichContext(ctx, scanned, s.Version()))
+			if tc.readFailure {
+				alternate, err := repositories.GetCVESummaryK8sResourceName(ctx)
+				require.NoError(t, err)
+				before, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, before)
+				client := repo.StorageClient.(*fakespdxv1beta1.FakeSpdxV1beta1)
+				client.PrependReactor("get", "vulnerabilitymanifestsummaries", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+					if action.(k8stesting.GetAction).GetName() == alternate {
+						return true, nil, domain.ErrMockError
+					}
+					return false, nil, nil
+				})
+				require.ErrorIs(t, s.ScanCVE(ctx), domain.ErrMockError)
+				after, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+				return
+			}
 			require.NoError(t, s.ScanCVE(ctx))
 
 			got, err := repo.GetCVESummary(ctx)
@@ -3211,6 +3268,22 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 			assert.Equal(t, int64(1), got.Spec.Severities.High.All)
 			assert.Equal(t, tc.wantRelevant, got.Spec.Severities.High.Relevant)
 			assert.Equal(t, tc.wantRelevant == 1, got.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name == relevant.Name)
+			if tc.rollbackStub {
+				assert.NotEqual(t, "pod-x-a-b", got.Name)
+			}
+			if tc.rollbackImage != "" {
+				legacy, err := repo.StorageClient.VulnerabilityManifestSummaries("default").Get(ctx, "pod-x-a-b", metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantRelevant, legacy.Spec.Severities.High.Relevant)
+			}
+			if tc.name == "other workload" {
+				first, err := repo.GetCVESummary(storedCtx)
+				require.NoError(t, err)
+				require.NotNil(t, first)
+				require.NotEqual(t, got.Name, first.Name)
+				require.Equal(t, relevant.Name, first.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name)
+				require.Equal(t, int64(1), first.Spec.Severities.High.Relevant)
+			}
 		})
 	}
 }
