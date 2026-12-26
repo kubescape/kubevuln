@@ -7,7 +7,9 @@ import (
 const (
 	// APKOwnershipAnnotation describes the inventory before file lists and
 	// installed sizes are stripped. It belongs to the payload, not the image.
-	APKOwnershipAnnotation  = "kubescape.io/apk-ownership"
+	// Use the inventory provenance prefix that earlier writers already clear
+	// on content replacement, including a rollback or a mixed-version rollout.
+	APKOwnershipAnnotation  = SBOMImportPrefix + "apk-ownership"
 	APKOwnershipSizeChecked = "size-checked-v1"
 	// APKOwnershipUnknown marks an adaptive report that could not verify APK ownership.
 	APKOwnershipUnknown = "unknown"

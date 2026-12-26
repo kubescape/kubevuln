@@ -1053,8 +1053,7 @@ func (a *APIServerStore) GetCVE(ctx context.Context, name, SBOMCreatorVersion, C
 		if err != nil {
 			return domain.CVEManifest{}, fmt.Errorf("checking cached APK ownership: %w", err)
 		}
-		checked := current.Annotations[domain.APKOwnershipAnnotation] == domain.APKOwnershipSizeChecked
-		if current.Annotations[domain.SBOMImportSource] != "" || checked != (ownership == domain.APKOwnershipSizeChecked) {
+		if !domain.MatchesAPKOwnership(manifest.Annotations, current.Annotations) {
 			return domain.CVEManifest{}, nil
 		}
 	}
@@ -2336,10 +2335,10 @@ func (a *APIServerStore) updateVEX(ctx context.Context, cve domain.CVEManifest, 
 	// replacing what used to be repeated O(n) scans over vexDoc.Statements with O(1) lookups.
 	statementIdx := buildLocalVexStatementIndex(vexDoc.Statements)
 
-	// An unchecked inventory can omit a previous CPE finding from both
-	// reports. That omission does not show that the component stopped loading.
+	// Only retained binaries can lose coverage when the supplemental pass
+	// is skipped. The vendor matcher still evaluates ordinary packages.
 	var evaluated map[vexStatementKey]bool
-	if cve.Annotations[domain.APKOwnershipAnnotation] == domain.APKOwnershipUnknown {
+	if len(cvep.UncheckedBinaryPURLs) > 0 {
 		evaluated = make(map[vexStatementKey]bool)
 	}
 	if cve.Content != nil {
@@ -2396,8 +2395,8 @@ func (a *APIServerStore) updateVEX(ctx context.Context, cve domain.CVEManifest, 
 
 		stmt := &vexDoc.Statements[i]
 		if evaluated != nil && stmt.Status == v1beta1.Status(vex.StatusAffected) &&
-			!anyPURLMatches(stmt.Products, func(purl string) bool {
-				return evaluated[vexStatementKey{name: stmt.Vulnerability.Name, purl: purl}]
+			anyPURLMatches(stmt.Products, func(purl string) bool {
+				return cvep.UncheckedBinaryPURLs[purl] && !evaluated[vexStatementKey{name: stmt.Vulnerability.Name, purl: purl}]
 			}) {
 			continue
 		}

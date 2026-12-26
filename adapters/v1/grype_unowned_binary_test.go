@@ -43,6 +43,7 @@ func nodeBinaryAt(ver, path string) syftPkg.Package {
 		Name:      "node",
 		Version:   ver,
 		Type:      syftPkg.BinaryPkg,
+		PURL:      "pkg:generic/node@" + ver,
 		Locations: file.NewLocationSet(file.NewLocation(path)),
 		CPEs:      []cpe.CPE{cpe.Must("cpe:2.3:a:nodejs:node.js:"+ver+":*:*:*:*:*:*:*", cpe.GeneratedSource)},
 	}
@@ -238,10 +239,15 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInStrippedSBOM(t *testing.T)
 				full.Annotations = map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipSizeChecked}
 				stripped.Annotations[helpersv1.InstanceIDMetadataKey] = "runtime"
 				assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped), "filtered inventories cannot prove ownership")
+				delete(stripped.Annotations, domain.APKOwnershipAnnotation)
 				stripped.FullInventory = &full
+				checked := scanBinaryReport(t, config.CVEMatchingAdaptive, stripped)
+				assert.Equal(t, domain.APKOwnershipSizeChecked, checked.Annotations[domain.APKOwnershipAnnotation])
 				assert.Equal(t, tc.want, scanIDs(t, config.CVEMatchingAdaptive, stripped))
 				full.Annotations = nil
 				assert.Empty(t, scanIDs(t, config.CVEMatchingAdaptive, stripped))
+				unchecked := scanBinaryReport(t, config.CVEMatchingAdaptive, stripped)
+				assert.Equal(t, map[string]bool{"pkg:generic/node@18.0.0": true}, unchecked.UncheckedBinaryPURLs)
 				report := scanBinaryReport(t, config.CVEMatchingAdaptive, full)
 				assert.Equal(t, domain.APKOwnershipUnknown, report.Annotations[domain.APKOwnershipAnnotation])
 			}

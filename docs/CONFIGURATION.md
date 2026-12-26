@@ -438,7 +438,10 @@ need no list.
 Stripping an SBOM removes file lists and installed sizes. Before stripping,
 the in-process scanner and sidecar compare each APK's installed size with
 the total size of its recorded regular files in the image. Only an APK-only OS
-inventory with matching sizes gets `kubescape.io/apk-ownership: size-checked-v1`.
+inventory with matching sizes gets
+`kubescape.io/sbom-import-apk-ownership: size-checked-v1`. The provenance
+prefix lets earlier kubevuln writers clear the marker on replacement.
+Only `kubescape.io/sbom-import-source` identifies an imported inventory.
 This catches a package entry that lost one or all of its nonempty file
 records while retaining its installed size. A zero-size APK can have no files.
 The check assumes the recorded size is accurate and cannot detect offsetting
@@ -465,11 +468,17 @@ scan, kubevuln checks ownership against the original inventory and matches
 only binaries retained by the filter. The filtered document does not store
 the original inventory. Scanning that subset alone skips the extra pass.
 
-When an adaptive image report records unknown APK ownership, a finding
-missing from both reports cannot establish that a component stopped loading.
-Existing affected OpenVEX statements for those findings are retained.
+When APK ownership is unknown, the runtime report identifies retained
+binaries whose extra match was skipped. For those package URLs, kubevuln
+preserves a previous local affected OpenVEX statement if the finding is
+absent from both reports. Ordinary vendor findings still follow the current
+assessment. This comparison needs a package URL on the binary.
+
 A change between checked and unchecked ownership invalidates the cached
-image report, even if the scanner and database versions are unchanged.
+image report, even if the tools have the same versions. A runtime scan
+checks the inventory again before using a cached image report. A summary
+refresh drops runtime counts with different ownership evidence until the
+next runtime scan.
 
 ### Backward compatibility
 

@@ -2,6 +2,7 @@ package repositories
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
@@ -94,4 +95,15 @@ func TestAPKOwnershipRefreshInvalidatesCachedReport(t *testing.T) {
 	inventory.Annotations = nil
 	require.NoError(t, store.StoreSBOM(ctx, inventory, false))
 	check(false)
+}
+
+func TestAPKOwnershipClearedByPreviousWriter(t *testing.T) {
+	// Older writers replace inventory provenance but preserve other annotations.
+	annotations := map[string]string{domain.APKOwnershipAnnotation: domain.APKOwnershipSizeChecked}
+	for key := range annotations {
+		if strings.HasPrefix(key, "kubescape.io/sbom-import-") {
+			delete(annotations, key)
+		}
+	}
+	require.NotContains(t, annotations, domain.APKOwnershipAnnotation)
 }

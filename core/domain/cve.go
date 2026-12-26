@@ -32,6 +32,9 @@ type ExceptionStats struct {
 
 // CVEManifest contains a JSON CVE report manifest with some metadata
 type CVEManifest struct {
+	// Runtime binaries that could not be checked by the supplemental matcher.
+	// Only needed while updating the local VEX document for this scan.
+	UncheckedBinaryPURLs map[string]bool `json:"-"`
 	// ReportCreatedAt is the successful vulnerability evaluation time. Zero means
 	// unknown; cache hits and SecurityException-only rewrites preserve this value.
 	ReportCreatedAt    time.Time

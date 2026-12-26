@@ -2963,6 +2963,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			deletedException  bool
 			missingRelevancy  bool
 			outdatedRelevancy bool
+			ownershipChanged  bool
 			exceptionErr      error
 		}{
 			{name: "upgraded image"},
@@ -2972,6 +2973,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 			{name: "same image preserves relevancy", sameImage: true},
 			{name: "same image missing relevancy", sameImage: true, missingRelevancy: true},
 			{name: "same image outdated relevancy", sameImage: true, outdatedRelevancy: true},
+			{name: "same image changed APK evidence", sameImage: true, ownershipChanged: true},
 			{name: "changed exceptions invalidate relevancy", sameImage: true, suppressed: true, deletedException: true},
 			{name: "failed exceptions preserve stored counts", suppressed: true, exceptionErr: errors.New("exception lookup failed")},
 			{name: "degraded exceptions preserve stored counts", suppressed: true, exceptionErr: domain.ErrExceptionsDegraded},
@@ -3006,6 +3008,15 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				}
 				relevant := current
 				relevant.Name = "runtime-findings"
+				if tc.ownershipChanged {
+					relevant.Annotations = map[string]string{
+						helpersv1.ToolVersionMetadataKey: sbomVer,
+						helpersv1.InstanceIDMetadataKey:  "runtime",
+						domain.APKOwnershipAnnotation:    domain.APKOwnershipUnknown,
+					}
+					current.Annotations[domain.APKOwnershipAnnotation] = domain.APKOwnershipSizeChecked
+					require.NoError(t, repo.StoreSBOM(ctx, domain.SBOM{Name: current.Name, Content: &v1beta1.SyftDocument{}, Annotations: current.Annotations}, false))
+				}
 				relevant.Content = &v1beta1.GrypeDocument{Matches: []v1beta1.Match{high}}
 				if tc.outdatedRelevancy {
 					relevant.CVEDBVersion = "old-db"
@@ -3060,7 +3071,7 @@ func TestScanService_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 				}
 				assert.Equal(t, wantHigh, summary.Spec.Severities.High.All)
 				assert.Equal(t, wantCritical, summary.Spec.Severities.Critical.All)
-				if tc.sameImage && !tc.missingRelevancy && !tc.outdatedRelevancy && !tc.deletedException {
+				if tc.sameImage && !tc.missingRelevancy && !tc.outdatedRelevancy && !tc.ownershipChanged && !tc.deletedException {
 					assert.Equal(t, int64(1), summary.Spec.Severities.High.Relevant)
 					relevantRef := summary.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj
 					assert.Equal(t, relevant.Name, relevantRef.Name)
@@ -3212,6 +3223,18 @@ func TestScanService_ScanCP_CacheHit_RefreshesWorkloadSummary(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, after)
 	assert.Equal(t, summary.Spec, after.Spec)
+
+	// The metadata check sees a checked inventory, but the SBOM repository
+	// subsequently supplies a replacement without that evidence.
+	cve.Annotations[domain.APKOwnershipAnnotation] = domain.APKOwnershipSizeChecked
+	require.NoError(t, repo.StoreSBOM(ctx, domain.SBOM{Name: slug, Content: &v1beta1.SyftDocument{}, Annotations: cve.Annotations}, false))
+	require.NoError(t, repo.StoreCVE(ctx, cve, false))
+	cached, err := repo.GetCVE(ctx, slug, sbomVer, cveVer, dbVer)
+	require.NoError(t, err)
+	require.NotNil(t, cached.Content)
+	scanner.names = nil
+	require.NoError(t, s.ScanCP(ctx))
+	assert.Equal(t, []string{slug, runtimeName}, scanner.names, "recompute both reports from the replacement inventory")
 }
 
 type cachedSummaryFailureRepository struct {
