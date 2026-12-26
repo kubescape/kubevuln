@@ -6,13 +6,9 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"go/types"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +26,7 @@ import (
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/tools/go/packages"
 	"k8s.io/utils/ptr"
 )
 
@@ -1144,30 +1141,38 @@ func (r *trackCloseReader) Close() error {
 
 // Tests of a method no scan calls say nothing about how a scan matches exceptions.
 func TestCVEExceptionIndex_HasNoTestOnlyMethods(t *testing.T) {
-	files, err := filepath.Glob("*.go")
+	assert.Empty(t, unusedIndexMethods(t, "."), "cveExceptionIndex methods unused by production code")
+}
+
+func TestUnusedIndexMethods(t *testing.T) {
+	// Only an unrelated receiver calls lookup in the active build.
+	assert.Equal(t, []string{"lookup"}, unusedIndexMethods(t, "./testdata/indexmethods"))
+}
+
+func unusedIndexMethods(t *testing.T, path string) []string {
+	t.Helper()
+	pkgs, err := packages.Load(&packages.Config{Mode: packages.LoadSyntax}, path)
 	require.NoError(t, err)
-	var methods []string
-	used := map[string]bool{}
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
+	require.Len(t, pkgs, 1)
+	pkg := pkgs[0]
+	require.Empty(t, pkg.Errors)
+
+	obj := pkg.Types.Scope().Lookup("cveExceptionIndex")
+	require.NotNil(t, obj)
+	index, ok := obj.Type().(*types.Named)
+	require.True(t, ok)
+	require.Positive(t, index.NumMethods())
+
+	// Compare the declared methods themselves, not just selector names.
+	used := make(map[types.Object]bool)
+	for _, sel := range pkg.TypesInfo.Selections {
+		used[sel.Obj()] = true
+	}
+	var unused []string
+	for method := range index.Methods() {
+		if !used[method] {
+			unused = append(unused, method.Name())
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
-		require.NoError(t, err)
-		ast.Inspect(file, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.FuncDecl:
-				if n.Recv != nil && types.ExprString(n.Recv.List[0].Type) == "*cveExceptionIndex" {
-					methods = append(methods, n.Name.Name)
-				}
-			case *ast.SelectorExpr:
-				used[n.Sel.Name] = true
-			}
-			return true
-		})
 	}
-	require.NotEmpty(t, methods)
-	for _, method := range methods {
-		assert.True(t, used[method], "cveExceptionIndex.%s is only called by tests", method)
-	}
+	return unused
 }
