@@ -437,12 +437,18 @@ need no list.
 
 Stripping an SBOM removes file lists and installed sizes. Before stripping,
 the in-process scanner and sidecar compare each APK's installed size with
-the total size of its recorded files in the image. Only an APK-only OS
+the total size of its recorded regular files in the image. Only an APK-only OS
 inventory with matching sizes gets `kubescape.io/apk-ownership: size-checked-v1`.
 This catches a package entry that lost one or all of its nonempty file
 records while retaining its installed size. A zero-size APK can have no files.
 The check assumes the recorded size is accurate and cannot detect offsetting
 changes to files or metadata.
+
+Syft can resolve a link and its target to the same path. The target counts
+only toward the APK that owns the regular file. A link-only package can use
+Alpine's one-byte placeholder when the target has a verified owner.
+Older APKs can report disk usage in blocks instead of file sizes. The
+original filesystem allocation cannot be verified from image file sizes.
 
 A size mismatch, unresolved link or different package size accounting can
 suppress CPE-only findings. Imported APK inventories and older inventories

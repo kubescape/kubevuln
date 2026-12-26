@@ -1,6 +1,8 @@
 package v1
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -24,6 +26,8 @@ import (
 	"github.com/anchore/syft/syft/source"
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/kubevuln/config"
 	"github.com/kubescape/kubevuln/core/domain"
@@ -84,7 +88,7 @@ func nodeCVEProvider() vulnerability.Provider {
 
 func scanIDs(t *testing.T, mode config.CVEMatchingMode, s domain.SBOM) []string {
 	t.Helper()
-	g := NewGrypeAdapter("", mode, []string{"redhat", "wolfi", "echo"})
+	g := NewGrypeAdapter("", mode, []string{"redhat", "wolfi", "echo", "alpine"})
 	g.store, g.dbStatus = nodeCVEProvider(), &vulnerability.ProviderStatus{}
 	report, err := g.ScanSBOM(context.Background(), s)
 	require.NoError(t, err)
@@ -220,10 +224,22 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 	server := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 	defer server.Close()
 
+	// Syft resolves both the shell symlink and its target to /bin/busybox.
+	shellFiles := func(size string) map[string][]byte {
+		return map[string][]byte{
+			"etc/os-release": []byte("ID=alpine\nNAME=Alpine Linux\nVERSION_ID=3.23.0\n"),
+			"lib/apk/db/installed": []byte("P:busybox\nV:1.37.0-r0\nA:x86_64\nI:7\no:busybox\nF:bin\nR:busybox\n\n" +
+				"P:busybox-binsh\nV:1.37.0-r0\nA:x86_64\nI:" + size + "\no:busybox\nF:bin\nR:sh\n\n"),
+			"bin/busybox":        []byte("busybox"),
+			"usr/local/bin/node": node,
+		}
+	}
+
 	for name, tc := range map[string]struct {
-		files    map[string][]byte
-		on       []string
-		adaptive []string
+		files     map[string][]byte
+		shellLink bool
+		on        []string
+		adaptive  []string
 	}{
 		"a binary no APK owns is matched by CPE": {
 			files: map[string][]byte{
@@ -234,6 +250,17 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 			},
 			on:       found,
 			adaptive: found,
+		},
+		"a shell link and its target belong to different APKs": {
+			files:     shellFiles("1"),
+			shellLink: true,
+			on:        found,
+			adaptive:  found,
+		},
+		"a shell link cannot explain other missing bytes": {
+			files:     shellFiles("8192"),
+			shellLink: true,
+			on:        found,
 		},
 		"an installed APK without file records leaves ownership unknown": {
 			files: map[string][]byte{
@@ -289,6 +316,18 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 		t.Run(name, func(t *testing.T) {
 			img, err := crane.Image(tc.files)
 			require.NoError(t, err)
+			if tc.shellLink {
+				var buf bytes.Buffer
+				tw := tar.NewWriter(&buf)
+				require.NoError(t, tw.WriteHeader(&tar.Header{Name: "bin/sh", Typeflag: tar.TypeSymlink, Linkname: "/bin/busybox", Mode: 0o777}))
+				require.NoError(t, tw.Close())
+				layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
+				})
+				require.NoError(t, err)
+				img, err = mutate.AppendLayers(img, layer)
+				require.NoError(t, err)
+			}
 			ref := strings.TrimPrefix(server.URL, "http://") + "/app:v1"
 			require.NoError(t, crane.Push(img, ref))
 
@@ -296,6 +335,9 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 			require.NoError(t, err)
 			require.NotNil(t, s.Content)
 
+			if tc.shellLink && len(tc.adaptive) == 0 {
+				require.NotContains(t, s.Annotations, domain.APKOwnershipAnnotation)
+			}
 			if len(tc.adaptive) > 0 {
 				require.Contains(t, s.Annotations, domain.APKOwnershipAnnotation)
 				tooLarge, err := NewSyftAdapter(time.Minute, 512<<20, 1, false, nil).CreateSBOM(t.Context(), "app", "", ref, domain.RegistryOptions{InsecureUseHTTP: true})

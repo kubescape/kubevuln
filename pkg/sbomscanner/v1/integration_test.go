@@ -211,7 +211,7 @@ func TestIntegration_APKOwnership(t *testing.T) {
 	require.NoError(t, crane.Push(img, ref))
 	client, srv, _ := startIntegrationServer(t)
 	defer srv.Stop()
-	defer client.Close()
+	defer func() { assert.NoError(t, client.Close()) }()
 	req := ScanRequest{ImageID: ref, ImageTag: ref, MaxImageSize: 512 << 20, MaxSBOMSize: 20 << 20,
 		Options: domain.RegistryOptions{InsecureUseHTTP: true}, Timeout: time.Minute}
 	result, err := client.CreateSBOM(t.Context(), req)
