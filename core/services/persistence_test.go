@@ -176,6 +176,7 @@ func TestScanService_ScanCP_HostPersistenceFailureStillUploads(t *testing.T) {
 				sbom, scan := hostFixture(t)
 				s.sbomRepository = &hostTestInventory{sbom: sbom}
 				s.relevancyProvider = persistenceRelevancy{scan}
+				ctx = context.WithValue(ctx, domain.WorkloadKey{}, hostProfileCommand("storage"))
 
 				err := s.ScanCP(ctx)
 				require.ErrorIs(t, err, storageErr)
@@ -207,6 +208,7 @@ func TestScanService_ScanCP_HostFilteredSBOMFailureStillUploads(t *testing.T) {
 	s.sbomRepository = &failingSBOMStore{hostTestInventory{sbom: sbom}}
 	s.storeFilteredSbom = true
 	s.relevancyProvider = persistenceRelevancy{scan}
+	ctx = context.WithValue(ctx, domain.WorkloadKey{}, hostProfileCommand("storage"))
 
 	require.NoError(t, s.ScanCP(ctx), "storing the filtered SBOM is not critical")
 	assert.Len(t, platform.submitted, 1)

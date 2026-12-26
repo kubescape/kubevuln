@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/kubevuln/core/ports"
 	"github.com/kubescape/kubevuln/repositories"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -208,17 +209,28 @@ func (p *hostTestPlatform) SubmitCVE(ctx context.Context, cve, cvep domain.CVEMa
 	p.relevant = append(p.relevant, cvep)
 	return nil
 }
+
+func hostProfileStore(t *testing.T, b domain.SBOM, namespaces ...string) *repositories.APIServerStore {
+	t.Helper()
+	cr := &v1beta1.SBOMSyft{ObjectMeta: metav1.ObjectMeta{Name: b.Name, Namespace: "storage", UID: "host-uid", ResourceVersion: "10", Labels: b.Labels, Annotations: map[string]string{helpersv1.StatusMetadataKey: helpersv1.Learning}}, Spec: v1beta1.SBOMSyftSpec{Metadata: v1beta1.SPDXMeta{Tool: v1beta1.ToolMeta{Name: b.SBOMCreatorName, Version: b.SBOMCreatorVersion}}, Syft: *b.Content}}
+	repo := repositories.NewFakeAPIServerStorage("storage", cr)
+	for _, ns := range namespaces {
+		cp := &v1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{Name: "cp", Namespace: ns, Annotations: map[string]string{helpersv1.InstanceIDMetadataKey: hostFixtureInstance, helpersv1.WlidMetadataKey: hostFixtureWLID, helpersv1.StatusMetadataKey: helpersv1.Learning, helpersv1.CompletionMetadataKey: helpersv1.Full}}, Spec: v1beta1.ContainerProfileSpec{Execs: []v1beta1.ExecCalls{{Path: "/usr/bin/tool"}}}}
+		_, err := repo.StorageClient.ContainerProfiles(ns).Create(context.Background(), cp, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	return repo
+}
+
 func TestScanHostCPStoredResultsAndRefresh(t *testing.T) {
 	for _, generation := range []bool{false, true} {
 		t.Run(map[bool]string{false: "generation disabled", true: "generation enabled"}[generation], func(t *testing.T) {
 			b, scan := hostFixture(t)
-			cr := &v1beta1.SBOMSyft{ObjectMeta: metav1.ObjectMeta{Name: b.Name, Namespace: "storage", UID: "host-uid", ResourceVersion: "10", Labels: b.Labels, Annotations: map[string]string{helpersv1.StatusMetadataKey: helpersv1.Learning}}, Spec: v1beta1.SBOMSyftSpec{Metadata: v1beta1.SPDXMeta{Tool: v1beta1.ToolMeta{Name: b.SBOMCreatorName, Version: b.SBOMCreatorVersion}}, Syft: *b.Content}}
-			cp := &v1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{Name: "cp", Namespace: "storage", Annotations: map[string]string{helpersv1.InstanceIDMetadataKey: hostFixtureInstance, helpersv1.WlidMetadataKey: hostFixtureWLID, helpersv1.StatusMetadataKey: helpersv1.Learning, helpersv1.CompletionMetadataKey: helpersv1.Full}}, Spec: v1beta1.ContainerProfileSpec{Execs: []v1beta1.ExecCalls{{Path: "/usr/bin/tool"}}}}
-			repo := repositories.NewFakeAPIServerStorage("storage", cr, cp)
+			repo := hostProfileStore(t, b, "storage")
 			scanner := &hostTestScanner{}
 			platform := &hostTestPlatform{t: t, recordingPlatform: recordingPlatform{exceptions: exceptionPolicyForTest("CVE-selected")}}
 			service := NewScanService(adapters.NewMockSBOMAdapter(true, false, false), repo, scanner, repo, platform, v1.NewContainerProfileAdapter(repo), true, true, generation, true, false)
-			ctx, err := service.ValidateScanCP(context.Background(), domain.ScanCommand{JobID: "host-job", Args: map[string]interface{}{domain.ArgsName: "cp", domain.ArgsNamespace: "storage"}})
+			ctx, err := service.ValidateScanCP(context.Background(), hostProfileCommand("storage"))
 			require.NoError(t, err)
 			accepted := 0
 			ctx = domain.WithHostInventoryReady(ctx, func() error { accepted++; return nil })
@@ -288,6 +300,12 @@ type hostTestInventory struct {
 	beforeReturn func()
 }
 
+func (r *hostTestInventory) HostProfileNamespace() string { return "storage" }
+
+func hostProfileCommand(namespace string) domain.ScanCommand {
+	return domain.ScanCommand{JobID: "host-job", Args: map[string]interface{}{domain.ArgsName: "cp", domain.ArgsNamespace: namespace}}
+}
+
 func (r *hostTestInventory) GetHostSBOM(context.Context, string) (domain.SBOM, error) {
 	r.calls++
 	if r.beforeReturn != nil {
@@ -314,7 +332,7 @@ func TestScanHostCPPendingAndRejectedReadiness(t *testing.T) {
 			service := NewScanService(adapters.NewMockSBOMAdapter(true, false, false), repo, scanner, nil, platform, nil, tc.storage, false, false, false, false)
 			// Host inventory errors carry a validated host scan context even before readiness.
 			ctx := domain.WithHostInventoryReady(context.Background(), func() error { return tc.accept })
-			err := service.scanHostCP(ctx, domain.ScanCommand{}, scan)
+			err := service.scanHostCP(ctx, hostProfileCommand("storage"), scan)
 			require.Error(t, err)
 			require.Empty(t, scanner.calls)
 			require.Empty(t, platform.submitted)
@@ -335,24 +353,88 @@ func TestScanHostCPPendingAndRejectedReadiness(t *testing.T) {
 	}
 }
 
+func createHostException(t *testing.T, repo *repositories.APIServerStore, namespace, id string) {
+	t.Helper()
+	_, err := repo.DynamicClient.Resource(schema.GroupVersionResource{Group: "kubescape.io", Version: "v1beta1", Resource: "securityexceptions"}).
+		Namespace(namespace).Create(context.Background(), &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "kubescape.io/v1beta1", "kind": "SecurityException",
+		"metadata": map[string]interface{}{"name": "accepted", "namespace": namespace},
+		"spec": map[string]interface{}{"vulnerabilities": []interface{}{map[string]interface{}{
+			"vulnerability": map[string]interface{}{"id": id}, "status": "not_affected",
+		}}},
+	}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+}
+
+func TestScanHostCPSharedManifestOwner(t *testing.T) {
+	b, scan := hostFixture(t)
+	repo := hostProfileStore(t, b, "storage", "other")
+	createHostException(t, repo, "storage", "CVE-selected")
+	createHostException(t, repo, "other", "CVE-ancestor")
+	scanner := &hostTestScanner{}
+	service := NewScanService(adapters.NewMockSBOMAdapter(true, false, false), repo, scanner, repo, adapters.NewMockPlatform(true, repo), v1.NewContainerProfileAdapter(repo), true, false, false, true, false)
+	ctx := context.WithValue(context.Background(), domain.WorkloadKey{}, domain.ScanCommand{Wlid: scan.Wlid, ContainerName: scan.ContainerName})
+	relevantName, err := scan.InstanceID.GetSlug(false)
+	require.NoError(t, err)
+
+	// A foreign profile can arrive before the first owner scan or in between rescans.
+	ownerScans := 0
+	for _, ns := range []string{"other", "storage", "other", "storage"} {
+		request, err := service.ValidateScanCP(context.Background(), hostProfileCommand(ns))
+		require.NoError(t, err)
+		err = service.ScanCP(request)
+		if ns == "storage" {
+			require.NoError(t, err)
+			ownerScans++
+		} else {
+			assert.ErrorContains(t, err, "host container profile namespace")
+		}
+		assert.Equal(t, ownerScans*2, len(scanner.calls))
+		summary, err := repo.GetCVESummary(ctx)
+		require.NoError(t, err)
+		if ownerScans == 0 {
+			assert.Nil(t, summary)
+			continue
+		}
+		require.NotNil(t, summary)
+		refs := summary.Spec.Vulnerabilities
+		require.Equal(t, b.Name, refs.ImageVulnerabilitiesObj.Name)
+		require.Equal(t, relevantName, refs.WorkloadVulnerabilitiesObj.Name)
+		for _, ref := range []v1beta1.VulnerabilitiesObjScope{refs.ImageVulnerabilitiesObj, refs.WorkloadVulnerabilitiesObj} {
+			got, err := repo.StorageClient.VulnerabilityManifests(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Len(t, got.Spec.Payload.IgnoredMatches, 1)
+			assert.Equal(t, "CVE-selected", got.Spec.Payload.IgnoredMatches[0].Vulnerability.ID, "after scanning %s", ns)
+			assert.Contains(t, matchIDs(got.Spec.Payload.Matches), "CVE-ancestor")
+		}
+	}
+}
+
+func TestScanHostCPRejectsForeignProfileBeforeLookup(t *testing.T) {
+	_, scan := hostFixture(t)
+	repo := &hostTestInventory{}
+	platform := &hostTestPlatform{t: t}
+	service := NewScanService(adapters.NewMockSBOMAdapter(true, false, false), repo, &hostTestScanner{}, nil, platform, nil, true, false, false, false, false)
+	for _, namespace := range []string{"", "other", "host"} {
+		err := service.scanHostCP(context.Background(), hostProfileCommand(namespace), scan)
+		require.ErrorContains(t, err, "host container profile namespace")
+		require.NotErrorIs(t, err, domain.ErrHostInventoryPending)
+	}
+	require.Zero(t, repo.calls)
+	require.Empty(t, platform.failures)
+	require.Empty(t, platform.submitted)
+}
+
 // With keepLocal the platform is MockPlatform, which must find the policies that live
 // alongside the host ContainerProfile, as BackendAdapter does.
 func TestScanHostCPKeepLocalAppliesProfileNamespaceException(t *testing.T) {
 	b, scan := hostFixture(t)
 	ctx := domain.WithHostInventoryReady(context.Background(), func() error { return nil })
 	repo := repositories.NewFakeAPIServerStorage("storage")
-	_, err := repo.DynamicClient.Resource(schema.GroupVersionResource{Group: "kubescape.io", Version: "v1beta1", Resource: "securityexceptions"}).
-		Namespace("storage").Create(ctx, &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "kubescape.io/v1beta1", "kind": "SecurityException",
-		"metadata": map[string]interface{}{"name": "accepted", "namespace": "storage"},
-		"spec": map[string]interface{}{"vulnerabilities": []interface{}{map[string]interface{}{
-			"vulnerability": map[string]interface{}{"id": "CVE-selected"}, "status": "not_affected",
-		}}},
-	}}, metav1.CreateOptions{})
-	require.NoError(t, err)
+	createHostException(t, repo, "storage", "CVE-selected")
 
 	service := NewScanService(adapters.NewMockSBOMAdapter(true, false, false), &hostTestInventory{sbom: b}, &hostTestScanner{}, repo, adapters.NewMockPlatform(true, repo), stubRelevancyProvider{scans: []ports.ContainerRelevancyScan{scan}}, true, false, false, false, false)
-	ctx, err = service.ValidateScanCP(ctx, domain.ScanCommand{Args: map[string]interface{}{domain.ArgsName: "cp", domain.ArgsNamespace: "storage"}})
+	ctx, err := service.ValidateScanCP(ctx, hostProfileCommand("storage"))
 	require.NoError(t, err)
 	require.NoError(t, service.ScanCP(ctx))
 
@@ -381,7 +463,7 @@ func TestScanHostCPInventoryFailureReporting(t *testing.T) {
 			var reporter func(context.Context, error)
 			ctx, cancel := context.WithCancel(context.Background())
 			ctx = domain.WithHostInventoryFailureReporter(ctx, func(report func(context.Context, error)) { reporter = report })
-			err := service.scanHostCP(ctx, domain.ScanCommand{JobID: "host-job"}, scan)
+			err := service.scanHostCP(ctx, hostProfileCommand("storage"), scan)
 			require.Error(t, err)
 			require.NotNil(t, reporter)
 			require.Empty(t, scanner.calls)
@@ -418,7 +500,7 @@ func TestScanHostCPCanceledLookupCannotReportLateFailure(t *testing.T) {
 			service := NewScanService(adapters.NewMockSBOMAdapter(true, false, false), repo, scanner, nil, platform, nil, true, false, false, false, false)
 			var reporter func(context.Context, error)
 			ctx = domain.WithHostInventoryFailureReporter(ctx, func(report func(context.Context, error)) { reporter = report })
-			require.ErrorIs(t, service.scanHostCP(ctx, domain.ScanCommand{}, scan), context.Canceled)
+			require.ErrorIs(t, service.scanHostCP(ctx, hostProfileCommand("storage"), scan), context.Canceled)
 			require.Empty(t, platform.failures)
 			require.Empty(t, scanner.calls)
 			reporter(context.Background(), domain.ErrHostInventoryUnavailable)
@@ -444,7 +526,7 @@ func TestScanHostCPInventoryFailureArbitration(t *testing.T) {
 				}
 				return nil
 			})
-			require.Error(t, service.scanHostCP(ctx, domain.ScanCommand{}, scan))
+			require.Error(t, service.scanHostCP(ctx, hostProfileCommand("storage"), scan))
 			require.Equal(t, 1, claimed)
 			if expired {
 				require.Empty(t, platform.failures)
