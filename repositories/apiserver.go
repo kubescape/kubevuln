@@ -65,6 +65,8 @@ const (
 	// written by a different component. Changing the string would orphan the annotation on
 	// already-stored manifests, so it stays as it is.
 	timestampMetadataKey string = "kubescape.io/timestamp"
+	// vexPendingMetadataKey stores domain.CVEManifest.VEXPending on the CVE manifest.
+	vexPendingMetadataKey string = "kubescape.io/vex-pending"
 )
 
 // securityExceptionListCacheCleaningInterval/TTL bound how stale the raw SecurityException/
@@ -1043,6 +1045,9 @@ func (a *APIServerStore) GetCVE(ctx context.Context, name, SBOMCreatorVersion, C
 	}
 	logger.L().Debug("got CVE manifest from storage",
 		helpers.String("name", name))
+	vexPending := manifest.Annotations[vexPendingMetadataKey] != ""
+	// the summary and the VEX document copy these annotations
+	delete(manifest.Annotations, vexPendingMetadataKey)
 	return domain.CVEManifest{
 		Name:               name,
 		ReportCreatedAt:    manifest.Spec.Metadata.Report.CreatedAt.Time,
@@ -1051,6 +1056,8 @@ func (a *APIServerStore) GetCVE(ctx context.Context, name, SBOMCreatorVersion, C
 		SBOMCreatorVersion: SBOMCreatorVersion,
 		CVEScannerVersion:  CVEScannerVersion,
 		CVEDBVersion:       CVEDBVersion,
+		VEXPending:         vexPending,
+		ResourceVersion:    manifest.ResourceVersion,
 		Content:            &manifest.Spec.Payload,
 	}, nil
 }
@@ -1135,15 +1142,40 @@ func (a *APIServerStore) StoreCVE(ctx context.Context, cve domain.CVEManifest, w
 	if cve.Content != nil {
 		manifest.Spec.Payload = *cve.Content
 	}
+	if cve.VEXPending {
+		manifest.Annotations = mergeMaps(maps.Clone(cve.Annotations), map[string]string{vexPendingMetadataKey: "true"})
+	}
 	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifests(a.Namespace),
 		"CVE manifest", cve.Name, &manifest, metav1.GetOptions{ResourceVersion: resourceVersionMetadata},
 		func(existing *v1beta1.VulnerabilityManifest) bool {
+			delete(existing.Annotations, vexPendingMetadataKey)
 			existing.Annotations = mergeInventoryAnnotations(existing.Annotations, manifest.Annotations, true)
 			existing.Labels = mergeMaps(existing.Labels, manifest.Labels)
 			existing.Spec = manifest.Spec
 			return true
 		},
 		helpers.String("relevant", strconv.FormatBool(withRelevancy)))
+}
+
+// ClearVEXPending removes only the annotation. Another scan may have stored a newer manifest since
+// cve was read, whose document is still owed, so that one is left as it is.
+func (a *APIServerStore) ClearVEXPending(ctx context.Context, cve domain.CVEManifest) error {
+	_, span := otel.Tracer("").Start(ctx, "APIServerStore.ClearVEXPending")
+	defer span.End()
+
+	manifests := a.StorageClient.VulnerabilityManifests(a.Namespace)
+	manifest, err := manifests.Get(ctx, cve.Name, metav1.GetOptions{})
+	if err == nil {
+		if manifest.ResourceVersion != cve.ResourceVersion {
+			return nil
+		}
+		delete(manifest.Annotations, vexPendingMetadataKey)
+		_, err = manifests.Update(ctx, manifest, metav1.UpdateOptions{})
+	}
+	if err != nil && !errors.IsConflict(err) && !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to clear pending VEX in storage: %w", err)
+	}
+	return nil
 }
 
 func parseVulnerabilitiesComponents(cve domain.CVEManifest, cvep domain.CVEManifest, namespace string, withRelevancy bool) v1beta1.VulnerabilitiesComponents {

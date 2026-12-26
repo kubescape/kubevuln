@@ -162,6 +162,12 @@ func (m *MemoryStore) StoreCVE(ctx context.Context, cve domain.CVEManifest, _ bo
 	return nil
 }
 
+// ClearVEXPending stores cve without the mark. The map keeps no revisions to compare.
+func (m *MemoryStore) ClearVEXPending(ctx context.Context, cve domain.CVEManifest) error {
+	cve.VEXPending = false
+	return m.StoreCVE(ctx, cve, false)
+}
+
 // StoreCVESummary records the manifests a summary write was given, in a map of its own.
 //
 // It used to write them into m.cveManifests, the map StoreCVE writes and GetCVE reads, which

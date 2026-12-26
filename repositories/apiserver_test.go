@@ -2402,6 +2402,42 @@ func TestAPIServerStore_createOrUpdate_conflictRetryStoresFullSpec(t *testing.T)
 	})
 }
 
+func TestAPIServerStore_ClearVEXPending(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		readAt      string
+		conflict    bool
+		wantPending bool
+	}{
+		{name: "unchanged manifest", readAt: "1"},
+		{name: "changed since it was read", readAt: "0", wantPending: true},
+		{name: "changed during the update", readAt: "1", conflict: true, wantPending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientset := newFakeStorageClientset(&v1beta1.VulnerabilityManifest{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kubescape", ResourceVersion: "1",
+					Annotations: map[string]string{vexPendingMetadataKey: "true", "other": "kept"}},
+				Spec: v1beta1.VulnerabilityManifestSpec{Payload: v1beta1.GrypeDocument{Matches: make([]v1beta1.Match, 2)}},
+			})
+			if tc.conflict {
+				clientset.PrependReactor("update", "vulnerabilitymanifests", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), name, fmt.Errorf("the object has been modified"))
+				})
+			}
+			a := newFakeAPIServerStore("kubescape", clientset.SpdxV1beta1())
+
+			require.NoError(t, a.ClearVEXPending(context.Background(), domain.CVEManifest{Name: name, ResourceVersion: tc.readAt}))
+
+			got, err := a.StorageClient.VulnerabilityManifests("kubescape").Get(context.Background(), name, metav1.GetOptions{})
+			require.NoError(t, err)
+			_, pending := got.Annotations[vexPendingMetadataKey]
+			assert.Equal(t, tc.wantPending, pending)
+			assert.Equal(t, "kept", got.Annotations["other"])
+			assert.Len(t, got.Spec.Payload.Matches, 2)
+		})
+	}
+}
+
 // Storage before v0.0.306 could leave an object's metadata row at an older resourceVersion
 // than its payload. A metadata-only read then always returns the stale version and every
 // update against it conflicts, so retrying with metadata-only reads can never succeed.

@@ -45,4 +45,9 @@ type CVEManifest struct {
 	CVEScannerName     string
 	CVEScannerVersion  string
 	CVEDBVersion       string
+	// VEXPending means the exception set this manifest was stored from was incomplete, so
+	// its VEX document is missing or outdated until a complete one publishes it.
+	VEXPending bool
+	// ResourceVersion is the storage revision GetCVE read this manifest at.
+	ResourceVersion string
 }
