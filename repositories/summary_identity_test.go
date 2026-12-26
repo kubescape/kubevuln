@@ -115,6 +115,32 @@ func TestSummaryCollisionLegacyStub(t *testing.T) {
 	require.ErrorIs(t, err, unavailable)
 }
 
+func TestSummaryCollisionOlderScanAfterLegacyStub(t *testing.T) {
+	store := NewFakeAPIServerStorage("kubescape")
+	ctx := collidingWorkloads(t)[0]
+	seedLegacySummary(t, store, ctx)
+	newer := context.WithValue(ctx, domain.TimestampKey{}, int64(2))
+	require.NoError(t, store.StoreCVESummaryStub(newer, helpersv1.UnsupportedSchema))
+	before, err := store.GetCVESummary(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, before)
+
+	require.NoError(t, store.StoreCVESummary(ctx, domain.CVEManifest{Name: "delayed"}, domain.CVEManifest{}, false))
+	after, err := store.GetCVESummary(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	require.Equal(t, before.Name, after.Name)
+	require.Equal(t, before, after)
+
+	latest := context.WithValue(ctx, domain.TimestampKey{}, int64(3))
+	require.NoError(t, store.StoreCVESummary(latest, domain.CVEManifest{Name: "latest"}, domain.CVEManifest{}, false))
+	got, err := store.GetCVESummary(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.NotEqual(t, before.Name, got.Name)
+	require.Equal(t, "latest", got.Spec.Vulnerabilities.ImageVulnerabilitiesObj.Name)
+}
+
 func TestSummaryCollisionAlternateDeletedDuringWrite(t *testing.T) {
 	client := newFakeStorageClientset()
 	store := newFakeAPIServerStore("kubescape", client.SpdxV1beta1())

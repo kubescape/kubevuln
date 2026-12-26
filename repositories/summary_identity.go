@@ -110,13 +110,19 @@ func (a *APIServerStore) writeSummary(ctx context.Context, ns, kind string, mani
 		if err != nil {
 			return err
 		}
-		// A rollback stub stays a fallback even if the alternate disappears
-		// between two scans. Both writers must target the same key.
-		if current == nil || current.Name != legacy || isLegacyStub(current) {
+		if current == nil || current.Name != legacy {
 			useAlternate = true
 			return nil
 		}
+		// Apply the usual timestamp check to the local copy before a Create
+		// can bypass it. A stub stays a fallback even if the alternate
+		// disappears between two scans, so never persist the merge there.
+		stub := isLegacyStub(current)
 		if !merge(current) {
+			return nil
+		}
+		if stub {
+			useAlternate = true
 			return nil
 		}
 		_, err = store.Update(ctx, current, metav1.UpdateOptions{})

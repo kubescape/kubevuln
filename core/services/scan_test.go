@@ -37,13 +37,16 @@ import (
 	sev1beta1 "github.com/kubescape/kubevuln/pkg/securityexception/v1beta1"
 	"github.com/kubescape/kubevuln/repositories"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	fakespdxv1beta1 "github.com/kubescape/storage/pkg/generated/clientset/versioned/typed/softwarecomposition/v1beta1/fake"
 	"github.com/kubescape/storage/pkg/registry/file/dynamicpathdetector"
 	"github.com/moby/moby/api/types/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestScanService_GenerateSBOM(t *testing.T) {
@@ -3170,11 +3173,13 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 		rollbackStub  bool
 		rollbackImage string
 		staleRuntime  bool
+		readFailure   bool
 		wantRelevant  int64
 	}{
 		{name: "same workload", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, wantRelevant: 1},
 		{name: "rollback stub at legacy key", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackStub: true, wantRelevant: 1},
 		{name: "rollback image only", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "imageSlug", wantRelevant: 1},
+		{name: "rollback alternate read failure", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "imageSlug", readFailure: true},
 		{name: "rollback stale runtime", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "imageSlug", staleRuntime: true},
 		{name: "rollback different image", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackImage: "other"},
 		{name: "same workload, other spelling", stored: stored, wlid: "wlid://cluster-Minikube-2/namespace-default/Pod-X", container: "A-B", annotations: true, wantRelevant: 1},
@@ -3235,6 +3240,25 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 
 			scanned := domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: tc.container, Wlid: tc.wlid}
 			ctx = addTimestamp(enrichContext(ctx, scanned, s.Version()))
+			if tc.readFailure {
+				alternate, err := repositories.GetCVESummaryK8sResourceName(ctx)
+				require.NoError(t, err)
+				before, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, before)
+				client := repo.StorageClient.(*fakespdxv1beta1.FakeSpdxV1beta1)
+				client.PrependReactor("get", "vulnerabilitymanifestsummaries", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+					if action.(k8stesting.GetAction).GetName() == alternate {
+						return true, nil, domain.ErrMockError
+					}
+					return false, nil, nil
+				})
+				require.ErrorIs(t, s.ScanCVE(ctx), domain.ErrMockError)
+				after, err := repo.GetCVESummary(ctx)
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+				return
+			}
 			require.NoError(t, s.ScanCVE(ctx))
 
 			got, err := repo.GetCVESummary(ctx)
