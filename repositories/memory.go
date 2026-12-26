@@ -158,6 +158,14 @@ func (m *MemoryStore) StoreCVE(ctx context.Context, cve domain.CVEManifest, _ bo
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if cve.CreateOnly {
+		for key := range m.cveManifests {
+			if key.Name == cve.Name {
+				return domain.ErrExceptionsDegraded
+			}
+		}
+		cve.CreateOnly = false
+	}
 	m.cveManifests[id] = cve
 	return nil
 }
@@ -188,6 +196,14 @@ func (m *MemoryStore) StoreCVESummary(ctx context.Context, cve domain.CVEManifes
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if cve.CreateOnly || cvep.CreateOnly {
+		for key := range m.cveSummaries {
+			if key.Name == cve.Name {
+				return domain.ErrExceptionsDegraded
+			}
+		}
+		cve.CreateOnly, cvep.CreateOnly = false, false
+	}
 	if withRelevancy {
 		idSumm := cveID{
 			Name:               cvep.Name,

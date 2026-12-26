@@ -205,11 +205,11 @@ func scanCPWithVEXPair(t *testing.T, scanner ports.CVEScanner, recorder *vexPair
 	return service.ScanCP(ctx)
 }
 
-// vexPairPublished is what a successful pass stores and submits, both manifests being in state.
+// A successful pass publishes one summary after saving both manifests.
+// Only a failed relevancy pass should publish an image-only summary.
 func vexPairPublished(state string) []string {
 	return []string{
 		"StoreCVE full=" + state + " filtered=none",
-		"StoreCVESummary full=" + state + " filtered=none",
 		"StoreCVE full=none filtered=" + state,
 		"StoreCVESummary full=" + state + " filtered=" + state,
 		"StoreVEX full=" + state + " filtered=" + state,
@@ -250,7 +250,7 @@ func TestScanService_ScanCPUsesOneExternalVEXOutcome(t *testing.T) {
 			name:       "full falls back",
 			sources:    feed,
 			fails:      []string{"scan full vex"},
-			want:       slices.Concat([]string{"scan full vex", "scan full plain"}, plain[:2], []string{"scan filtered plain"}, plain[2:]),
+			want:       slices.Concat([]string{"scan full vex", "scan full plain"}, plain[:1], []string{"scan filtered plain"}, plain[1:]),
 			wantMetric: []string{`{outcome="apply_failed"} 2`},
 		},
 		{
@@ -272,7 +272,7 @@ func TestScanService_ScanCPUsesOneExternalVEXOutcome(t *testing.T) {
 			name:       "filtered cannot be scanned at all",
 			sources:    feed,
 			fails:      []string{"scan filtered vex", "scan filtered plain"},
-			want:       slices.Concat([]string{"scan full vex", "scan filtered vex", "scan filtered plain"}, vex[:2]),
+			want:       slices.Concat([]string{"scan full vex", "scan filtered vex", "scan filtered plain"}, vex[:1], []string{"StoreCVESummary full=vex filtered=none"}),
 			wantReason: scanfailure.ReasonCVEMatchingFailed,
 			wantMetric: []string{`{outcome="applied"} 1`, `{outcome="apply_failed"} 1`},
 		},
@@ -280,30 +280,30 @@ func TestScanService_ScanCPUsesOneExternalVEXOutcome(t *testing.T) {
 			name:        "SBOM cannot be filtered",
 			sources:     feed,
 			filterFails: true,
-			want:        slices.Concat([]string{"scan full vex"}, vex[:2]),
+			want:        slices.Concat([]string{"scan full vex"}, vex[:1], []string{"StoreCVESummary full=vex filtered=none"}),
 			wantReason:  scanfailure.ReasonUnexpected,
 			wantMetric:  []string{`{outcome="applied"} 1`},
 		},
 		{
 			name:       "no feed available",
 			sources:    []vexsource.Source{{URL: server.URL + "/unavailable"}},
-			want:       slices.Concat([]string{"scan full plain"}, plain[:2], []string{"scan filtered plain"}, plain[2:]),
+			want:       slices.Concat([]string{"scan full plain"}, plain[:1], []string{"scan filtered plain"}, plain[1:]),
 			wantMetric: []string{`{outcome="no_documents"} 2`},
 		},
 		{
 			name: "no feed configured",
-			want: slices.Concat([]string{"scan full plain"}, plain[:2], []string{"scan filtered plain"}, plain[2:]),
+			want: slices.Concat([]string{"scan full plain"}, plain[:1], []string{"scan filtered plain"}, plain[1:]),
 		},
 		{
 			name:       "no feed configured, filtered cannot be scanned",
 			fails:      []string{"scan filtered plain"},
-			want:       slices.Concat([]string{"scan full plain"}, plain[:2], []string{"scan filtered plain"}),
+			want:       slices.Concat([]string{"scan full plain"}, plain[:1], []string{"scan filtered plain", "StoreCVESummary full=plain filtered=none"}),
 			wantReason: scanfailure.ReasonCVEMatchingFailed,
 		},
 		{
 			name:        "no feed configured, SBOM cannot be filtered",
 			filterFails: true,
-			want:        slices.Concat([]string{"scan full plain"}, plain[:2]),
+			want:        slices.Concat([]string{"scan full plain"}, plain[:1], []string{"StoreCVESummary full=plain filtered=none"}),
 			wantReason:  scanfailure.ReasonUnexpected,
 		},
 	} {

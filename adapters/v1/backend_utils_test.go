@@ -6,8 +6,13 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +45,7 @@ func linearExceptionLookup(srcCVEList []armotypes.VulnerabilityExceptionPolicy, 
 		for j := range srcCVEList[i].VulnerabilityPolicies {
 			if strings.EqualFold(srcCVEList[i].VulnerabilityPolicies[j].Name, CVEName) {
 				// an exception contributes at most once however many of its policies carry
-				// the name, matching what the index does with its per-exception seen set
+				// the name, as with lookupMatch
 				l = append(l, srcCVEList[i])
 				break
 			}
@@ -50,6 +55,10 @@ func linearExceptionLookup(srcCVEList []armotypes.VulnerabilityExceptionPolicy, 
 		return l
 	}
 	return nil
+}
+
+func matchWithID(id string) v1beta1.Match {
+	return v1beta1.Match{Vulnerability: v1beta1.Vulnerability{VulnerabilityMetadata: v1beta1.VulnerabilityMetadata{ID: id}}}
 }
 
 func TestGetCVEExceptionMatchCVENameFromList(t *testing.T) {
@@ -232,13 +241,13 @@ func TestGetCVEExceptionMatchCVENameFromList(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			actual := buildCVEExceptionIndex(tc.srcCVEList).lookup(tc.CVEName, tc.isFixed)
+			actual := buildCVEExceptionIndex(tc.srcCVEList).lookupMatch(matchWithID(tc.CVEName), tc.isFixed)
 			assert.Equal(t, tc.expected, actual)
 		})
 	}
 }
 
-// buildCVEExceptionIndex+lookup must return exactly what a linear scan of the exception list
+// buildCVEExceptionIndex+lookupMatch must return exactly what a linear scan of the exception list
 // returns for the same inputs, since callers switched from the linear scan to the index to
 // avoid re-walking the full exception list per match.
 func TestCVEExceptionIndex_MatchesLinearScan(t *testing.T) {
@@ -263,7 +272,7 @@ func TestCVEExceptionIndex_MatchesLinearScan(t *testing.T) {
 	for _, cve := range []string{"CVE-2021-1234", "cve-2021-1234", "CVE-2021-5678", "CVE-9999-0000"} {
 		for _, filterFixed := range []bool{false, true} {
 			want := linearExceptionLookup(srcCVEList, cve, filterFixed)
-			got := index.lookup(cve, filterFixed)
+			got := index.lookupMatch(matchWithID(cve), filterFixed)
 			assert.Equal(t, want, got, "cve=%s filterFixed=%v", cve, filterFixed)
 		}
 	}
@@ -394,7 +403,7 @@ func BenchmarkGetCVEExceptionMatch(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			index := buildCVEExceptionIndex(srcCVEList)
 			for _, cve := range cveNames {
-				index.lookup(cve, false)
+				index.lookupMatch(matchWithID(cve), false)
 			}
 		}
 	})
@@ -1015,7 +1024,7 @@ func TestGetCVEExceptionMatch_PolicyMatchesAtMostOnce(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildCVEExceptionIndex(tt.list).lookup(tt.cve, false)
+			got := buildCVEExceptionIndex(tt.list).lookupMatch(matchWithID(tt.cve), false)
 			assert.Len(t, got, tt.wantLen)
 		})
 	}
@@ -1032,9 +1041,9 @@ func TestGetCVEExceptionMatch_ExpiredOnFixSkipsWholePolicy(t *testing.T) {
 		ExpiredOnFix:          &expiredOnFix,
 	}
 
-	assert.Empty(t, buildCVEExceptionIndex([]armotypes.VulnerabilityExceptionPolicy{p}).lookup("CVE-2021-44228", true))
-	assert.Empty(t, buildCVEExceptionIndex([]armotypes.VulnerabilityExceptionPolicy{p}).lookup("GHSA-jfh8", true))
-	assert.Len(t, buildCVEExceptionIndex([]armotypes.VulnerabilityExceptionPolicy{p}).lookup("CVE-2021-44228", false), 1)
+	assert.Empty(t, buildCVEExceptionIndex([]armotypes.VulnerabilityExceptionPolicy{p}).lookupMatch(matchWithID("CVE-2021-44228"), true))
+	assert.Empty(t, buildCVEExceptionIndex([]armotypes.VulnerabilityExceptionPolicy{p}).lookupMatch(matchWithID("GHSA-jfh8"), true))
+	assert.Len(t, buildCVEExceptionIndex([]armotypes.VulnerabilityExceptionPolicy{p}).lookupMatch(matchWithID("CVE-2021-44228"), false), 1)
 }
 
 // Summarize collected its severity stats in a map and emitted them in iteration order, which
@@ -1131,4 +1140,34 @@ func (r *trackCloseReader) Close() error {
 		return r.closeFn()
 	}
 	return nil
+}
+
+// Tests of a method no scan calls say nothing about how a scan matches exceptions.
+func TestCVEExceptionIndex_HasNoTestOnlyMethods(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	require.NoError(t, err)
+	var methods []string
+	used := map[string]bool{}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		require.NoError(t, err)
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncDecl:
+				if n.Recv != nil && types.ExprString(n.Recv.List[0].Type) == "*cveExceptionIndex" {
+					methods = append(methods, n.Name.Name)
+				}
+			case *ast.SelectorExpr:
+				used[n.Sel.Name] = true
+			}
+			return true
+		})
+	}
+	require.NotEmpty(t, methods)
+	for _, method := range methods {
+		assert.True(t, used[method], "cveExceptionIndex.%s is only called by tests", method)
+	}
 }
