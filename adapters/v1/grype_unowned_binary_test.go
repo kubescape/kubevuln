@@ -236,10 +236,10 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 	}
 
 	for name, tc := range map[string]struct {
-		files     map[string][]byte
-		shellLink bool
-		on        []string
-		adaptive  []string
+		files        map[string][]byte
+		link, target string
+		on           []string
+		adaptive     []string
 	}{
 		"a binary no APK owns is matched by CPE": {
 			files: map[string][]byte{
@@ -251,16 +251,27 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 			on:       found,
 			adaptive: found,
 		},
+		"a file in a linked directory still contributes its regular bytes": {
+			files: map[string][]byte{
+				"etc/os-release":       []byte("ID=alpine\nNAME=Alpine Linux\nVERSION_ID=3.23.0\n"),
+				"lib/apk/db/installed": []byte("P:tool\nV:1-r0\nA:x86_64\nI:4\nF:bin\nR:tool\n\n"),
+				"usr/bin/tool":         []byte("tool"),
+				"usr/local/bin/node":   node,
+			},
+			link: "bin", target: "/usr/bin",
+			on:       found,
+			adaptive: found,
+		},
 		"a shell link and its target belong to different APKs": {
-			files:     shellFiles("1"),
-			shellLink: true,
-			on:        found,
-			adaptive:  found,
+			files: shellFiles("1"),
+			link:  "bin/sh", target: "/bin/busybox",
+			on:       found,
+			adaptive: found,
 		},
 		"a shell link cannot explain other missing bytes": {
-			files:     shellFiles("8192"),
-			shellLink: true,
-			on:        found,
+			files: shellFiles("8192"),
+			link:  "bin/sh", target: "/bin/busybox",
+			on: found,
 		},
 		"an installed APK without file records leaves ownership unknown": {
 			files: map[string][]byte{
@@ -316,10 +327,10 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 		t.Run(name, func(t *testing.T) {
 			img, err := crane.Image(tc.files)
 			require.NoError(t, err)
-			if tc.shellLink {
+			if tc.link != "" {
 				var buf bytes.Buffer
 				tw := tar.NewWriter(&buf)
-				require.NoError(t, tw.WriteHeader(&tar.Header{Name: "bin/sh", Typeflag: tar.TypeSymlink, Linkname: "/bin/busybox", Mode: 0o777}))
+				require.NoError(t, tw.WriteHeader(&tar.Header{Name: tc.link, Typeflag: tar.TypeSymlink, Linkname: tc.target, Mode: 0o777}))
 				require.NoError(t, tw.Close())
 				layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
 					return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
@@ -335,7 +346,7 @@ func TestGrypeAdapter_AdaptiveMatchesUnownedBinariesInGeneratedSBOM(t *testing.T
 			require.NoError(t, err)
 			require.NotNil(t, s.Content)
 
-			if tc.shellLink && len(tc.adaptive) == 0 {
+			if tc.link != "" && len(tc.adaptive) == 0 {
 				require.NotContains(t, s.Annotations, domain.APKOwnershipAnnotation)
 			}
 			if len(tc.adaptive) > 0 {
