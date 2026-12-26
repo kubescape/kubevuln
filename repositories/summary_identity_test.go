@@ -87,6 +87,34 @@ func TestSummaryCollisionRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSummaryCollisionLegacyStub(t *testing.T) {
+	client := newFakeStorageClientset()
+	store := newFakeAPIServerStore("kubescape", client.SpdxV1beta1())
+	ctx := collidingWorkloads(t)[0]
+	seedLegacySummary(t, store, ctx)
+	require.NoError(t, store.StoreCVESummaryStub(ctx, helpersv1.UnsupportedSchema))
+	stub, err := store.GetCVESummary(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, stub)
+	require.Equal(t, "pod-a-b-c", stub.Name)
+	require.Equal(t, helpersv1.UnsupportedSchema, stub.Annotations[helpersv1.StatusMetadataKey])
+
+	// A failed alternate lookup is not proof that the stub is the only copy.
+	alternate, err := GetCVESummaryK8sResourceName(ctx)
+	require.NoError(t, err)
+	unavailable := apierrors.NewServiceUnavailable("temporary read failure")
+	client.PrependReactor("get", "vulnerabilitymanifestsummaries", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == alternate {
+			return true, nil, unavailable
+		}
+		return false, nil, nil
+	})
+	_, err = store.GetCVESummary(ctx)
+	require.ErrorIs(t, err, unavailable)
+	err = store.StoreCVESummary(ctx, domain.CVEManifest{Name: "image"}, domain.CVEManifest{}, false)
+	require.ErrorIs(t, err, unavailable)
+}
+
 func TestConcurrentSummaryCollision(t *testing.T) {
 	store := NewFakeAPIServerStorage("kubescape")
 	contexts := collidingWorkloads(t)

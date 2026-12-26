@@ -10,6 +10,7 @@ import (
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/kubevuln/core/domain"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	spdxv1beta1 "github.com/kubescape/storage/pkg/generated/clientset/versioned/typed/softwarecomposition/v1beta1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -42,6 +43,34 @@ func ownsSummary(workload domain.ScanCommand, summary *v1beta1.VulnerabilityMani
 		strings.EqualFold(summary.Annotations[helpersv1.ContainerNameMetadataKey], workload.ContainerName)
 }
 
+// A rolled-back writer can leave a status-only stub at the legacy key
+// after a real report was stored at the alternate key. Reads and writes
+// must agree on which report to refresh, including after a conflict.
+func lookupOwnedSummary(ctx context.Context, store spdxv1beta1.VulnerabilityManifestSummaryInterface, workload domain.ScanCommand, legacy, alternate string) (*v1beta1.VulnerabilityManifestSummary, error) {
+	current, err := store.Get(ctx, legacy, metav1.GetOptions{})
+	if errors.IsNotFound(err) || (err == nil && !ownsSummary(workload, current)) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if current.Annotations[helpersv1.StatusMetadataKey] != helpersv1.UnsupportedSchema || summaryHasVulnerabilityData(current) {
+		return current, nil
+	}
+
+	report, err := store.Get(ctx, alternate, metav1.GetOptions{})
+	if errors.IsNotFound(err) {
+		return current, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if ownsSummary(workload, report) && summaryHasVulnerabilityData(report) {
+		return report, nil
+	}
+	return current, nil
+}
+
 func (a *APIServerStore) writeSummary(ctx context.Context, ns, kind string, manifest *v1beta1.VulnerabilityManifestSummary, opts metav1.GetOptions, merge func(*v1beta1.VulnerabilityManifestSummary) bool, details ...helpers.IDetails) error {
 	store := a.StorageClient.VulnerabilityManifestSummaries(ns)
 	workload, _ := ctx.Value(domain.WorkloadKey{}).(domain.ScanCommand)
@@ -56,13 +85,16 @@ func (a *APIServerStore) writeSummary(ctx context.Context, ns, kind string, mani
 	// object if its current resourceVersion still belongs to this owner.
 	useAlternate := false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current, err := store.Get(ctx, legacy, metav1.GetOptions{})
-		if errors.IsNotFound(err) || (err == nil && !ownsSummary(workload, current)) {
+		current, err := lookupOwnedSummary(ctx, store, workload, legacy, manifest.Name)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Name != legacy {
 			useAlternate = true
 			return nil
 		}
-		if err != nil || !merge(current) {
-			return err
+		if !merge(current) {
+			return nil
 		}
 		_, err = store.Update(ctx, current, metav1.UpdateOptions{})
 		if errors.IsNotFound(err) {

@@ -3167,9 +3167,11 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 		wlid         string
 		container    string
 		annotations  bool
+		rollbackStub bool
 		wantRelevant int64
 	}{
 		{name: "same workload", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, wantRelevant: 1},
+		{name: "rollback stub at legacy key", stored: stored, wlid: stored.Wlid, container: "a-b", annotations: true, rollbackStub: true, wantRelevant: 1},
 		{name: "same workload, other spelling", stored: stored, wlid: "wlid://cluster-Minikube-2/namespace-default/Pod-X", container: "A-B", annotations: true, wantRelevant: 1},
 		{name: "other workload", stored: stored, wlid: "wlid://cluster-minikube/namespace-default/pod-x-a", container: "b", annotations: true},
 		{name: "other workload with a long name", stored: domain.ScanCommand{ImageSlug: "imageSlug", ContainerName: "a-b", Wlid: "wlid://cluster-minikube/namespace-default/pod-" + x},
@@ -3192,6 +3194,19 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 			require.NoError(t, repo.StoreCVE(storedCtx, cve, false))
 			require.NoError(t, repo.StoreCVE(storedCtx, relevant, true))
 			require.NoError(t, repo.StoreCVESummary(storedCtx, cve, relevant, true))
+			if tc.rollbackStub {
+				// A rolled-back writer only knows the legacy name. Its status-only
+				// stub must not hide the runtime report when the new writer returns.
+				summaries := repo.StorageClient.VulnerabilityManifestSummaries("default")
+				_, err := summaries.Create(ctx, &v1beta1.VulnerabilityManifestSummary{
+					ObjectMeta: metav1.ObjectMeta{Name: "pod-x-a-b", Namespace: "default", Annotations: map[string]string{
+						helpersv1.WlidMetadataKey:          tc.stored.Wlid,
+						helpersv1.ContainerNameMetadataKey: tc.stored.ContainerName,
+						helpersv1.StatusMetadataKey:        helpersv1.UnsupportedSchema,
+					}},
+				}, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
 			if !tc.annotations {
 				summary, err := repo.GetCVESummary(storedCtx)
 				require.NoError(t, err)
@@ -3216,6 +3231,9 @@ func TestScanService_ScanCVE_CacheHit_IgnoresRelevancyOfAnotherWorkload(t *testi
 			assert.Equal(t, int64(1), got.Spec.Severities.High.All)
 			assert.Equal(t, tc.wantRelevant, got.Spec.Severities.High.Relevant)
 			assert.Equal(t, tc.wantRelevant == 1, got.Spec.Vulnerabilities.WorkloadVulnerabilitiesObj.Name == relevant.Name)
+			if tc.rollbackStub {
+				assert.NotEqual(t, "pod-x-a-b", got.Name)
+			}
 			if tc.name == "other workload" {
 				first, err := repo.GetCVESummary(storedCtx)
 				require.NoError(t, err)

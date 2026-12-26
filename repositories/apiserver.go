@@ -1077,12 +1077,9 @@ func (a *APIServerStore) GetCVESummary(ctx context.Context) (*v1beta1.Vulnerabil
 	legacy := legacySummaryName(workload)
 	store := a.StorageClient.VulnerabilityManifestSummaries(workloadNamespace)
 	if legacy != "" {
-		current, err := store.Get(ctx, legacy, metav1.GetOptions{})
-		if err == nil && ownsSummary(workload, current) {
-			return current, nil
-		}
-		if err != nil && !errors.IsNotFound(err) {
-			return nil, err
+		current, err := lookupOwnedSummary(ctx, store, workload, legacy, name)
+		if err != nil || current != nil {
+			return current, err
 		}
 	}
 	manifest, err := store.Get(ctx, name, metav1.GetOptions{})
