@@ -507,7 +507,7 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 		var resultErr error
 		var filteredCve domain.CVEManifest
 		var exceptions exceptionSnapshot
-		cachedContent := cve.Content
+		var preserveRelevancy bool
 		cvep := domain.CVEManifest{}
 		var cvepErr error
 		var vexOutcome, cvepVEXOutcome string
@@ -558,7 +558,7 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 			}
 		} else {
 			// Publish VEX after computing the relevancy result below.
-			cve, filteredCve, exceptions, resultErr = s.reconcileCachedCVE(ctx, cve, slug, false)
+			cve, filteredCve, exceptions, preserveRelevancy, resultErr = s.reconcileCachedCVE(ctx, cve, slug, false)
 		}
 		persistenceErr = errors.Join(persistenceErr, resultErr)
 		s.rememberOversizedCVE(slug, dbVersion, resultErr)
@@ -567,7 +567,6 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 		// the full image result discoverable without losing valid runtime data.
 		publishImageFallback := func() {
 			if resultErr == nil {
-				preserveRelevancy := cachedContent != nil && maps.Equal(v1.IgnoredMatchKeys(cachedContent), v1.IgnoredMatchKeys(filteredCve.Content))
 				persistenceErr = errors.Join(persistenceErr, s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy, exceptions))
 			}
 		}
@@ -736,7 +735,7 @@ func (s *ScanService) ScanCVE(ctx context.Context) error {
 
 		persistenceErr = s.storeFilteredCVE(ctx, cve, workload.ImageSlug)
 	} else {
-		cve, _, _, persistenceErr = s.reconcileCachedCVE(ctx, cve, workload.ImageSlug, true)
+		cve, _, _, _, persistenceErr = s.reconcileCachedCVE(ctx, cve, workload.ImageSlug, true)
 	}
 
 	// submit CVE manifest to platform, only if we have a wlid
@@ -849,7 +848,7 @@ func (s *ScanService) ScanRegistry(ctx context.Context) error {
 
 		persistenceErr = s.storeFilteredCVE(ctx, cve, workload.ImageSlug)
 	} else {
-		cve, _, _, persistenceErr = s.reconcileCachedCVE(ctx, cve, workload.ImageSlug, true)
+		cve, _, _, _, persistenceErr = s.reconcileCachedCVE(ctx, cve, workload.ImageSlug, true)
 	}
 
 	// report scan success to platform
@@ -989,7 +988,9 @@ func (s *ScanService) storeVEX(ctx context.Context, cve, cvep domain.CVEManifest
 // Returns the input cve with suppressed matches restored (so SubmitCVE/StoreVEX
 // receive the same unfiltered data a cache miss would produce, matching every
 // caller's existing use of the mutated cve.Content after this call), the freshly
-// storage-safe filtered copy, and the exception snapshot used for filtering.
+// storage-safe filtered copy, the exception snapshot, and whether the stored
+// runtime result can be reused. Compute that decision on the version we actually
+// reconciled, which may be newer than the first cache read after a conflict.
 // A partial exception fetch cannot remove suppressions from that filtered copy.
 //
 // Persist changed suppressions and confirmation of a partial lookup when
@@ -997,21 +998,21 @@ func (s *ScanService) storeVEX(ctx context.Context, cve, cvep domain.CVEManifest
 // Image-only scans refresh the summary even if another workload already
 // populated the image cache. ScanCP publishes the summary and VEX itself
 // once the relevancy result is known.
-func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEManifest, imageSlug string, publishImageResult bool) (restoredCve, filteredCve domain.CVEManifest, exceptions exceptionSnapshot, err error) {
-	restoredCve, filteredCve, exceptions, err = s.reconcileCachedCVEOnce(ctx, cve, imageSlug, publishImageResult)
+func (s *ScanService) reconcileCachedCVE(ctx context.Context, cve domain.CVEManifest, imageSlug string, publishImageResult bool) (restoredCve, filteredCve domain.CVEManifest, exceptions exceptionSnapshot, preserveRelevancy bool, err error) {
+	restoredCve, filteredCve, exceptions, preserveRelevancy, err = s.reconcileCachedCVEOnce(ctx, cve, imageSlug, publishImageResult)
 	if !apierrors.IsConflict(err) || cve.CachedResourceVersion == "" {
-		return restoredCve, filteredCve, exceptions, err
+		return restoredCve, filteredCve, exceptions, preserveRelevancy, err
 	}
 	// Re-evaluate once if a concurrent scan replaced the cached report.
 	// A version miss or a second conflict must go through a later scan.
 	latest, readErr := s.cveRepository.GetCVE(ctx, cve.Name, cve.SBOMCreatorVersion, cve.CVEScannerVersion, cve.CVEDBVersion)
 	if readErr != nil || latest.Content == nil || latest.CachedResourceVersion == cve.CachedResourceVersion {
-		return restoredCve, filteredCve, exceptions, errors.Join(err, readErr)
+		return restoredCve, filteredCve, exceptions, preserveRelevancy, errors.Join(err, readErr)
 	}
 	return s.reconcileCachedCVEOnce(ctx, latest, imageSlug, publishImageResult)
 }
 
-func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVEManifest, imageSlug string, publishImageResult bool) (restoredCve, filteredCve domain.CVEManifest, exceptions exceptionSnapshot, err error) {
+func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVEManifest, imageSlug string, publishImageResult bool) (restoredCve, filteredCve domain.CVEManifest, exceptions exceptionSnapshot, preserveRelevancy bool, err error) {
 	cachedCve := cve
 	prevIgnored := v1.IgnoredMatchKeys(cve.Content)
 	cve.Content = v1.RestoreSuppressedMatches(cve.Content)
@@ -1020,7 +1021,7 @@ func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVE
 
 	if s.storage {
 		curIgnored := v1.IgnoredMatchKeys(filteredCve.Content)
-		preserveRelevancy := maps.Equal(prevIgnored, curIgnored)
+		preserveRelevancy = maps.Equal(prevIgnored, curIgnored)
 		previouslyIncomplete := cachedCve.Annotations[incompleteExceptions] == "true"
 		// A successful retry may confirm the very same suppressions as the
 		// partial lookup. Persist that confirmation even when the set is unchanged.
@@ -1042,7 +1043,7 @@ func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVE
 					// not tagged as manifestStoreError: the image's manifest is already stored,
 					// only stale. Marking it would skip the image on every later pass and a
 					// removed exception would never reach the stored manifest.
-					return cve, filteredCve, exceptions, fmt.Errorf("storing cached CVE %q: %w", cve.Name, err)
+					return cve, filteredCve, exceptions, false, fmt.Errorf("storing cached CVE %q: %w", cve.Name, err)
 				}
 				// The stored manifest just changed, so the VEX document describing it is
 				// now stale. Republish it, but only from a known-complete exception set,
@@ -1079,7 +1080,7 @@ func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVE
 		}
 	}
 
-	return cve, filteredCve, exceptions, err
+	return cve, filteredCve, exceptions, preserveRelevancy, err
 }
 
 // refreshCachedCVESummary updates the workload's reference and counts without
@@ -1099,6 +1100,15 @@ func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CV
 				cvep, err = s.cveRepository.GetCVE(ctx, name, cve.SBOMCreatorVersion, cve.CVEScannerVersion, cve.CVEDBVersion)
 				if err != nil {
 					return fmt.Errorf("getting cached relevancy CVE %q: %w", name, err)
+				}
+				// A complete refresh may have re-evaluated these counts without
+				// rewriting the runtime report. Leave a valid summary intact on a
+				// degraded lookup, but still repair legacy namespace references.
+				refs := summary.Spec.Vulnerabilities
+				if !exceptions.complete && cvep.Content != nil &&
+					refs.ImageVulnerabilitiesObj.Namespace == cve.CachedNamespace &&
+					refs.WorkloadVulnerabilitiesObj.Namespace == cvep.CachedNamespace {
+					return nil
 				}
 			}
 		}
