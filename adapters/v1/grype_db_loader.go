@@ -1,7 +1,6 @@
 package v1
 
 import (
-	"github.com/anchore/grype/grype"
 	"github.com/anchore/grype/grype/db/v6/distribution"
 	"github.com/anchore/grype/grype/db/v6/installation"
 	"github.com/anchore/grype/grype/vulnerability"
@@ -17,9 +16,9 @@ type DefaultVulnerabilityDBLoader struct{}
 
 var _ VulnerabilityDBLoader = DefaultVulnerabilityDBLoader{}
 
-// LoadDB calls grype.LoadVulnerabilityDB to load the vulnerability provider.
+// LoadDB updates the database and opens the vulnerability provider, see loadLinkedDB.
 func (DefaultVulnerabilityDBLoader) LoadDB(distCfg distribution.Config, installCfg installation.Config) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
-	return grype.LoadVulnerabilityDB(distCfg, installCfg, true)
+	return loadLinkedDB(distCfg, installCfg)
 }
 
 // VulnerabilityDBLoaderFunc adapts a function to the VulnerabilityDBLoader interface.
