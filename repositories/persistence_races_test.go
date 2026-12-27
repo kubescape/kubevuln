@@ -93,3 +93,40 @@ func TestAPIServerStore_StoreCVE_PermanentUpdateError(t *testing.T) {
 	assert.True(t, apierrors.IsForbidden(err))
 	assert.Equal(t, 1, updates, "permanent errors must not be retried")
 }
+
+func TestCachedCVERecreatedAtSameResourceVersion(t *testing.T) {
+	clientset := newFakeStorageClientset(&v1beta1.VulnerabilityManifest{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kubescape", UID: "replacement", ResourceVersion: "1"},
+	})
+	repo := newFakeAPIServerStore("kubescape", clientset.SpdxV1beta1())
+	cached := domain.CVEManifest{
+		Name: name, CachedUID: "deleted", CachedResourceVersion: "1",
+		WrittenRevision: &domain.ReportRevision{},
+	}
+	require.True(t, apierrors.IsConflict(repo.StoreCVE(t.Context(), cached, false)))
+	require.Empty(t, *cached.WrittenRevision)
+	require.Len(t, clientset.Actions(), 1)
+	require.Equal(t, "get", clientset.Actions()[0].GetVerb())
+}
+
+func TestSummaryRevisionRequiresBothIdentityFields(t *testing.T) {
+	// A successful rewrite without a revision must not carry forward either
+	// the cached identity or annotations inherited from a previous summary.
+	cve := domain.CVEManifest{
+		Name: name, Content: &v1beta1.GrypeDocument{},
+		CachedUID: "cached", CachedResourceVersion: "1",
+		WrittenRevision: &domain.ReportRevision{UID: "written"},
+	}
+	annotations := map[string]string{
+		imageReportUID: "old", imageReportVersion: "old",
+		runtimeReportUID: "old", runtimeReportVersion: "old",
+		"other": "keep",
+	}
+	setReportRevisions(annotations, cve, domain.CVEManifest{}, false)
+	require.Equal(t, map[string]string{"other": "keep"}, annotations)
+
+	cve.WrittenRevision.ResourceVersion = "2"
+	setReportRevisions(annotations, cve, domain.CVEManifest{}, false)
+	require.Equal(t, "written", annotations[imageReportUID])
+	require.Equal(t, "2", annotations[imageReportVersion])
+}

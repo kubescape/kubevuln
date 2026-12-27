@@ -106,8 +106,10 @@ func (s *ScanService) scanHostCP(ctx context.Context, parent domain.ScanCommand,
 			// no return, storing the filtered SBOM is not critical
 		}
 	}
+	stored.WrittenRevision = &domain.ReportRevision{}
 	persistenceErr := s.cveRepository.StoreCVE(ctx, stored, false)
 	if persistenceErr == nil {
+		storedRelevant.WrittenRevision = &domain.ReportRevision{}
 		persistenceErr = s.cveRepository.StoreCVE(ctx, storedRelevant, true)
 	}
 	if persistenceErr == nil {
