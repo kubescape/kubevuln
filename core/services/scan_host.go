@@ -96,8 +96,13 @@ func (s *ScanService) scanHostCP(ctx context.Context, parent domain.ScanCommand,
 	}
 	setHostCVEIdentity(&cve, sbom, scan.Wlid)
 	setHostCVEIdentity(&cvep, filtered, scan.Wlid)
-	stored, _ := s.applyExceptionsToManifest(ctx, cve)
-	storedRelevant, _ := s.applyExceptionsToManifest(ctx, cvep)
+	// Both host reports contribute to one summary. Use one exception
+	// snapshot and preserve existing results if the lookup was incomplete.
+	exceptions := s.lookupExceptions(ctx)
+	stored := s.filterManifest(ctx, cve, exceptions.policies)
+	storedRelevant := s.filterManifest(ctx, cvep, exceptions.policies)
+	stored.CreateOnly = !exceptions.complete || stored.Content == nil
+	storedRelevant.CreateOnly = !exceptions.complete || storedRelevant.Content == nil
 	domain.UpdateScanPhase(ctx, "result_storage")
 	if s.storeFilteredSbom {
 		if err := s.sbomRepository.StoreSBOM(ctx, filtered, true); err != nil {
@@ -106,11 +111,9 @@ func (s *ScanService) scanHostCP(ctx context.Context, parent domain.ScanCommand,
 			// no return, storing the filtered SBOM is not critical
 		}
 	}
-	stored.WrittenRevision = &domain.ReportRevision{}
-	persistenceErr := s.cveRepository.StoreCVE(ctx, stored, false)
+	persistenceErr := s.storeCVEManifest(ctx, &stored, false)
 	if persistenceErr == nil {
-		storedRelevant.WrittenRevision = &domain.ReportRevision{}
-		persistenceErr = s.cveRepository.StoreCVE(ctx, storedRelevant, true)
+		persistenceErr = s.storeCVEManifest(ctx, &storedRelevant, true)
 	}
 	if persistenceErr == nil {
 		persistenceErr = s.cveRepository.StoreCVESummary(ctx, stored, storedRelevant, true)

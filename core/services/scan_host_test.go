@@ -337,6 +337,33 @@ func TestScanHostCPPendingAndRejectedReadiness(t *testing.T) {
 
 // With keepLocal the platform is MockPlatform, which must find the policies that live
 // alongside the host ContainerProfile, as BackendAdapter does.
+func TestScanHostCPIncompleteExceptionsPreserveReports(t *testing.T) {
+	b, scan := hostFixture(t)
+	relevantName, err := scan.InstanceID.GetSlug(false)
+	require.NoError(t, err)
+	for _, name := range []string{b.Name, relevantName} {
+		t.Run(name, func(t *testing.T) {
+			ctx := domain.WithHostInventoryReady(t.Context(), func() error { return nil })
+			repo := repositories.NewFakeAPIServerStorage("storage")
+			original := domain.CVEManifest{Name: name, Content: &v1beta1.GrypeDocument{
+				IgnoredMatches: []v1beta1.IgnoredMatch{ignoredMatchForTest("CVE-selected")},
+			}}
+			require.NoError(t, repo.StoreCVE(ctx, original, name == relevantName))
+			platform := &hostTestPlatform{t: t, recordingPlatform: recordingPlatform{getExceptionsErr: domain.ErrExceptionsDegraded}}
+			service := NewScanService(adapters.NewMockSBOMAdapter(true, false, false), &hostTestInventory{sbom: b}, &hostTestScanner{}, repo, platform, stubRelevancyProvider{scans: []ports.ContainerRelevancyScan{scan}}, true, false, false, false, false)
+			ctx, err := service.ValidateScanCP(ctx, domain.ScanCommand{Args: map[string]interface{}{domain.ArgsName: "cp", domain.ArgsNamespace: "storage"}})
+			require.NoError(t, err)
+			err = service.ScanCP(ctx)
+			got, readErr := repo.StorageClient.VulnerabilityManifests("storage").Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, readErr)
+			t.Logf("preserved suppressions=%d", len(got.Spec.Payload.IgnoredMatches))
+			require.ErrorIs(t, err, domain.ErrExceptionsDegraded)
+			require.Equal(t, *original.Content, got.Spec.Payload)
+			require.Len(t, platform.submitted, 1)
+		})
+	}
+}
+
 func TestScanHostCPKeepLocalAppliesProfileNamespaceException(t *testing.T) {
 	b, scan := hostFixture(t)
 	ctx := domain.WithHostInventoryReady(context.Background(), func() error { return nil })

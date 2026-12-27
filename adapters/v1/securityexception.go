@@ -615,11 +615,8 @@ func isExceptionSourcedIgnore(im v1beta1.IgnoredMatch) bool {
 }
 
 // IgnoredMatchKeys returns the set of match-identity keys for a manifest's ignored matches.
-// Keyed by vulnerability ID + artifact name + version (via \x00 separators) rather than CVE ID
-// alone, because an ExpiredOnFix policy suppresses only the matches of a CVE that have no known
-// fix (hasKnownFix, via the exception lookup), so two matches of the same CVE can
-// have different suppression states. The manifest content is fixed across a cache hit, so these
-// keys are stable and detect both ID- and fix-state-driven changes to the ignored set.
+// A policy can distinguish packages by name, version and PURL, including
+// qualifiers such as architecture. Keep these variants distinct on cache hits.
 //
 // Matches with no known CVE ID still get a key, prefixed with \x01 to keep them out of the
 // ID-keyed namespace, so that a suppression-state change limited to ID-less matches is still
@@ -631,11 +628,15 @@ func IgnoredMatchKeys(doc *v1beta1.GrypeDocument) map[string]struct{} {
 	}
 	for _, im := range doc.IgnoredMatches {
 		m := im.Match
-		if m.Vulnerability.ID != "" {
-			keys[m.Vulnerability.ID+"\x00"+m.Artifact.Name+"\x00"+m.Artifact.Version] = struct{}{}
-		} else {
-			keys["\x01"+m.Artifact.Name+"\x00"+m.Artifact.Version] = struct{}{}
+		prefix := m.Vulnerability.ID + "\x00"
+		if m.Vulnerability.ID == "" {
+			prefix = "\x01"
 		}
+		key := prefix + m.Artifact.Name + "\x00" + m.Artifact.Version
+		if m.Artifact.PURL != "" {
+			key += "\x00" + m.Artifact.PURL
+		}
+		keys[key] = struct{}{}
 	}
 	return keys
 }

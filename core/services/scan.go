@@ -1027,7 +1027,11 @@ func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVE
 		// A successful retry may confirm the very same suppressions as the
 		// partial lookup. Persist that confirmation even when the set is unchanged.
 		confirmed := exceptions.complete && previouslyIncomplete
-		if !preserveRelevancy || confirmed {
+		if preserveRelevancy && !confirmed {
+			// Equivalent suppression keys do not prove the transformed payload
+			// was stored. Count the exact report that owns the cached revision.
+			filteredCve = cachedCve
+		} else {
 			// Persist additions freely, but never persist removals when the
 			// exception set is incomplete: a transient SecurityException CRD
 			// list failure must not look like a deletion and wipe suppression
@@ -1062,8 +1066,6 @@ func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVE
 					s.storeVEX(ctx, filteredCve, filteredCve, false, imageSlug)
 				}
 			} else {
-				// Summaries must describe the suppressions we retained in storage,
-				// including ScanCP's later summary with freshly computed relevancy.
 				filteredCve = cachedCve
 				preserveRelevancy = true
 			}
@@ -1073,9 +1075,6 @@ func (s *ScanService) reconcileCachedCVEOnce(ctx context.Context, cve domain.CVE
 		// Only a refresh from unchanged, previously complete suppressions can
 		// repair references without publishing a partially filtered result.
 		refreshFromCache := publishImageResult && preserveRelevancy && !previouslyIncomplete
-		if !exceptions.complete && refreshFromCache {
-			filteredCve = cachedCve
-		}
 		filteredCve.CreateOnly = !exceptions.complete && !refreshFromCache
 		if publishImageResult {
 			err = s.refreshCachedCVESummary(ctx, filteredCve, preserveRelevancy, exceptions)
