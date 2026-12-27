@@ -1,7 +1,9 @@
 package v1
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +62,22 @@ func advisories(t *testing.T, store vulnerability.Provider) []string {
 	return ids
 }
 
+// heldDeletedFiles lists the deleted files under dir that the process still has open. It
+// finds none on a system without /proc.
+func heldDeletedFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	fds, err := filepath.Glob("/proc/self/fd/*")
+	require.NoError(t, err)
+	var held []string
+	for _, fd := range fds {
+		target, err := os.Readlink(fd)
+		if err == nil && strings.HasPrefix(target, dir) && strings.HasSuffix(target, "(deleted)") {
+			held = append(held, target)
+		}
+	}
+	return held
+}
+
 // An update puts the new database at the path of the old one while the old store is still
 // serving. The store loaded after it has to read the new database.
 func TestDefaultVulnerabilityDBLoaderReadsTheUpdatedDatabase(t *testing.T) {
@@ -88,6 +106,7 @@ func TestDefaultVulnerabilityDBLoaderReadsTheUpdatedDatabase(t *testing.T) {
 
 	require.NoError(t, old.Close())
 	assert.Equal(t, []string{"CVE-2099-0002"}, advisories(t, updated), "after the old store closed")
+	assert.Empty(t, heldDeletedFiles(t, installCfg.DBRootDir), "replaced database files still open")
 
 	assert.Implements(t, (*vulnerability.StoreMetadataProvider)(nil), updated)
 	assert.Implements(t, (*vulnerability.EOLChecker)(nil), updated)
