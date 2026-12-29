@@ -310,12 +310,20 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 	// Strip the SBOM to reduce size
 	v1beta1.StripSBOM(syftSBOM)
 
+	// Convert to SyftDocument before checking size so MaxSbomSize is compared against the
+	// stored document rather than Syft's larger internal model, matching node-agent.
+	doc, err := syftmeta.ToDomain(*syftSBOM)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert SBOM: %w", err)
+	}
+
 	// Check in-memory size. This is necessarily a post-hoc check: Syft doesn't expose an
 	// incremental/streaming size hook to check MaxSbomSize during cataloging, only once
 	// syft.CreateSBOM above has already returned a complete result (see #473 and the
 	// maxSBOMSize caveat in docs/CONFIGURATION.md). Memory used while generating is bounded
-	// by the scanner container's memory limit, not by MaxSbomSize.
-	sz := size.Of(syftSBOM)
+	// by the scanner container's memory limit, not by MaxSbomSize. The converted document is
+	// measured, not Syft's own model, so that the result is comparable with node-agent's.
+	sz := size.Of(doc)
 	if sz > int(req.MaxSbomSize) {
 		metrics.RecordScanFallback(ctx, metrics.ComponentSidecar, metrics.FallbackCategorySizeClassification, metrics.FallbackStrategySBOMTooLarge, metrics.FallbackOutcomeClassified)
 		logger.L().Warning("SBOM exceeds size limit",
@@ -330,11 +338,7 @@ func (s *scannerServer) CreateSBOM(ctx context.Context, req *pb.CreateSBOMReques
 		}, nil
 	}
 
-	// Convert to SyftDocument and serialize
-	doc, err := syftmeta.ToDomain(*syftSBOM)
-	if err != nil {
-		return nil, fmt.Errorf("failed to convert SBOM: %w", err)
-	}
+	// Serialize the converted document
 	docBytes, err := json.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize SBOM: %w", err)

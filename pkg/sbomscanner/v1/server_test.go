@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,8 +21,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DmitriyVTitov/size"
 	"github.com/anchore/stereoscope/pkg/image"
 	"github.com/anchore/syft/syft"
+	"github.com/anchore/syft/syft/file"
+	"github.com/anchore/syft/syft/pkg"
 	"github.com/anchore/syft/syft/sbom"
 	"github.com/anchore/syft/syft/source"
 	"github.com/gofrs/flock"
@@ -30,9 +34,11 @@ import (
 	"github.com/kubescape/kubevuln/core/domain"
 	"github.com/kubescape/kubevuln/internal/metrics"
 	"github.com/kubescape/kubevuln/internal/registryauth"
+	"github.com/kubescape/kubevuln/internal/syftmeta"
 	"github.com/kubescape/kubevuln/internal/syftsource"
 	"github.com/kubescape/kubevuln/internal/tools"
 	pb "github.com/kubescape/kubevuln/pkg/sbomscanner/v1/proto"
+	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -1113,3 +1119,132 @@ func TestCreateSBOM_AuthDenied_ReturnsUnauthorize(t *testing.T) {
 	}
 }
 
+// TestCreateSBOM_MeasuresConvertedDocumentSize is a regression test for #1360:
+// the sidecar scanner used to compare MaxSbomSize against size.Of(syftSBOM) (Syft's
+// internal model) rather than the converted SyftDocument, disagreeing with node-agent
+// by a factor of 3-5x on the same image.
+func TestCreateSBOM_MeasuresConvertedDocumentSize(t *testing.T) {
+	layerBytes, layerHash, diffId, err := makeDummyTarGz(64)
+	require.NoError(t, err)
+
+	configPayload := fmt.Sprintf(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}`, diffId)
+	configBytes := []byte(configPayload)
+	configHash := fmt.Sprintf("%x", sha256.Sum256(configBytes))
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+		switch r.URL.Path {
+		case "/v2/":
+			w.WriteHeader(http.StatusOK)
+		case "/v2/test-image-size/manifests/latest":
+			w.Header().Set("Content-Type", "application/vnd.docker.distribution.manifest.v2+json")
+			_, _ = w.Write([]byte(fmt.Sprintf(`{
+				"schemaVersion": 2,
+				"mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+				"config": {"mediaType": "application/vnd.docker.container.image.v1+json", "size": %d, "digest": "sha256:%s"},
+				"layers": [{"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip", "size": %d, "digest": "sha256:%s"}]
+			}`, len(configBytes), configHash, len(layerBytes), layerHash)))
+		case fmt.Sprintf("/v2/test-image-size/blobs/sha256:%s", configHash):
+			_, _ = w.Write(configBytes)
+		case fmt.Sprintf("/v2/test-image-size/blobs/sha256:%s", layerHash):
+			_, _ = w.Write(layerBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	newSyftSBOM := func() *sbom.SBOM {
+		pkgs := make([]pkg.Package, 0, 20)
+		for i := range 20 {
+			p := pkg.Package{
+				Name:      fmt.Sprintf("pkg-%d", i),
+				Version:   fmt.Sprintf("1.0.%d", i),
+				Type:      pkg.ApkPkg,
+				PURL:      fmt.Sprintf("pkg:apk/alpine/pkg-%d@1.0.%d", i, i),
+				Locations: file.NewLocationSet(file.NewLocation(fmt.Sprintf("/lib/apk/db/installed-%d", i))),
+			}
+			p.SetID()
+			pkgs = append(pkgs, p)
+		}
+		return &sbom.SBOM{
+			Artifacts: sbom.Artifacts{
+				Packages: pkg.NewCollection(pkgs...),
+			},
+		}
+	}
+
+	probe := newSyftSBOM()
+	v1beta1.StripSBOM(probe)
+	syftSize := size.Of(probe)
+	doc, err := syftmeta.ToDomain(*probe)
+	require.NoError(t, err)
+	docSize := size.Of(doc)
+	require.Greater(t, syftSize, docSize,
+		"fixture must exercise the gap where Syft's model is larger than the converted document")
+
+	cataloger := syftsource.SBOMCatalogerFunc(func(_ context.Context, _ source.Source, _ *syft.CreateSBOMConfig) (*sbom.SBOM, error) {
+		return newSyftSBOM(), nil
+	})
+	client, cleanup := startTestServer(t, WithCataloger(cataloger))
+	defer cleanup()
+
+	t.Run("accepts SBOM when converted document fits within MaxSbomSize", func(t *testing.T) {
+		resp, err := client.CreateSBOM(context.Background(), &pb.CreateSBOMRequest{
+			ImageId:         u.Host + "/test-image-size",
+			ImageTag:        u.Host + "/test-image-size:latest",
+			Platform:        "linux/amd64",
+			MaxImageSize:    1 << 30,
+			MaxSbomSize:     int32(docSize),
+			TimeoutSeconds:  30,
+			InsecureUseHttp: true,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, helpersv1.Learning, resp.Status)
+		assert.Equal(t, int64(docSize), resp.SbomSize)
+		assert.NotEmpty(t, resp.SbomDocument)
+		assert.Empty(t, resp.StatusReason)
+	})
+
+	t.Run("marks SBOM TooLarge without document when converted document exceeds MaxSbomSize", func(t *testing.T) {
+		resp, err := client.CreateSBOM(context.Background(), &pb.CreateSBOMRequest{
+			ImageId:         u.Host + "/test-image-size",
+			ImageTag:        u.Host + "/test-image-size:latest",
+			Platform:        "linux/amd64",
+			MaxImageSize:    1 << 30,
+			MaxSbomSize:     int32(docSize - 1),
+			TimeoutSeconds:  30,
+			InsecureUseHttp: true,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, helpersv1.TooLarge, resp.Status)
+		assert.Equal(t, int64(docSize), resp.SbomSize)
+		assert.Equal(t, domain.ReasonSBOMTooLarge, resp.StatusReason)
+		assert.Empty(t, resp.SbomDocument)
+	})
+
+	t.Run("returns error when conversion fails", func(t *testing.T) {
+		badCataloger := syftsource.SBOMCatalogerFunc(func(_ context.Context, _ source.Source, _ *syft.CreateSBOMConfig) (*sbom.SBOM, error) {
+			return &sbom.SBOM{Source: source.Description{Metadata: math.NaN()}}, nil
+		})
+		badClient, badCleanup := startTestServer(t, WithCataloger(badCataloger))
+		defer badCleanup()
+
+		resp, err := badClient.CreateSBOM(context.Background(), &pb.CreateSBOMRequest{
+			ImageId:         u.Host + "/test-image-size",
+			ImageTag:        u.Host + "/test-image-size:latest",
+			Platform:        "linux/amd64",
+			MaxImageSize:    1 << 30,
+			MaxSbomSize:     1 << 30,
+			TimeoutSeconds:  30,
+			InsecureUseHttp: true,
+		})
+		require.Error(t, err)
+		assert.Nil(t, resp)
+	})
+}

@@ -437,12 +437,31 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 
 	// strip the SBOM to reduce size
 	v1beta1.StripSBOM(syftSBOM)
+
+	// convert SBOM before checking size so maxSBOMSize is compared against the stored
+	// document rather than Syft's larger internal model, matching node-agent.
+	logger.L().Debug("converting SBOM",
+		helpers.String("imageID", imageID))
+	doc, err := syftmeta.ToDomain(*syftSBOM)
+	if err != nil {
+		// syftmeta.ToDomain returns (nil, err) when the Syft document can't be marshalled --
+		// a package carrying a non-JSON-encodable metadata value (a float NaN/Inf, say) is
+		// enough (see #904, #894). Return here rather than measuring or dereferencing a nil
+		// document below.
+		logger.L().Ctx(ctx).Warning("failed to convert SBOM to domain model",
+			helpers.Error(err),
+			helpers.String("imageID", imageID))
+		domainSBOM.Status = helpersv1.Incomplete
+		return domainSBOM, fmt.Errorf("converting SBOM: %w", err)
+	}
+
 	// check the size of the SBOM. This is necessarily a post-hoc check: Syft doesn't expose
 	// an incremental/streaming size hook to check maxSBOMSize during cataloging, only once
 	// syft.CreateSBOM above has already returned a complete result (see #473 and the
 	// maxSBOMSize caveat in docs/CONFIGURATION.md). Memory used while generating is bounded
-	// by the process's memory limit, not by maxSBOMSize.
-	sz := size.Of(syftSBOM)
+	// by the process's memory limit, not by maxSBOMSize. The converted document is measured,
+	// not Syft's own model, so that the result is comparable with node-agent's.
+	sz := size.Of(doc)
 	domainSBOM.Annotations[helpersv1.ResourceSizeMetadataKey] = fmt.Sprintf("%d", sz)
 	if sz > s.maxSBOMSize {
 		metrics.RecordScanFallback(ctx, metrics.ComponentInProcess, metrics.FallbackCategorySizeClassification, metrics.FallbackStrategySBOMTooLarge, metrics.FallbackOutcomeClassified)
@@ -458,22 +477,7 @@ func (s *SyftAdapter) CreateSBOM(ctx context.Context, name, imageID, imageTag st
 
 	// mark SBOM as ready
 	domainSBOM.Status = helpersv1.Learning
-
-	// convert SBOM
-	logger.L().Debug("converting SBOM",
-		helpers.String("imageID", imageID))
-	domainSBOM.Content, err = syftmeta.ToDomain(*syftSBOM)
-	if err != nil {
-		// syftmeta.ToDomain returns (nil, err) when the Syft document can't be marshalled --
-		// a package carrying a non-JSON-encodable metadata value (a float NaN/Inf, say) is
-		// enough (see #904, #894). The completion log below reads domainSBOM.Content, so
-		// return here rather than dereferencing the nil pointer it now holds.
-		logger.L().Ctx(ctx).Warning("failed to convert SBOM to domain model",
-			helpers.Error(err),
-			helpers.String("imageID", imageID))
-		domainSBOM.Status = helpersv1.Incomplete
-		return domainSBOM, fmt.Errorf("converting SBOM: %w", err)
-	}
+	domainSBOM.Content = doc
 
 	// return SBOM
 	logger.L().Debug("returning SBOM",

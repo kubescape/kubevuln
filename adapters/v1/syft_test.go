@@ -13,6 +13,7 @@ import (
 	"github.com/anchore/syft/syft/sbom"
 	"github.com/anchore/syft/syft/source"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -25,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DmitriyVTitov/size"
 	"github.com/anchore/syft/syft/format/syftjson/model"
 	"github.com/gofrs/flock"
 	"github.com/kinbiko/jsonassert"
@@ -34,6 +36,7 @@ import (
 	"github.com/kubescape/kubevuln/internal/syftmeta"
 	"github.com/kubescape/kubevuln/internal/syftsource"
 	"github.com/kubescape/kubevuln/internal/testfixture"
+	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1136,4 +1139,72 @@ func Test_SyftAdapter_WithCataloger(t *testing.T) {
 
 	_, _ = adapter.cataloger.CreateSBOM(context.Background(), nil, nil)
 	assert.True(t, called)
+}
+
+// Test_syftAdapter_CreateSBOM_MeasuresConvertedDocumentSize is a regression test for #1360:
+// SyftAdapter used to compare maxSBOMSize against size.Of(syftSBOM) (Syft's internal model),
+// while node-agent measures the converted stored document. Because Syft's model is several
+// times larger, an SBOM whose converted document fits within maxSBOMSize was rejected as
+// TooLarge by kubevuln.
+func Test_syftAdapter_CreateSBOM_MeasuresConvertedDocumentSize(t *testing.T) {
+	host := mockRegistryImage(t)
+
+	raw := testfixture.Bytes("testdata/alpine-sbom.json")
+	newSyftSBOM := func() *sbom.SBOM {
+		var d model.Document
+		require.NoError(t, json.Unmarshal(raw, &d))
+		return toSyftModel(d)
+	}
+
+	probe := newSyftSBOM()
+	v1beta1.StripSBOM(probe)
+	syftSize := size.Of(probe)
+	doc, err := syftmeta.ToDomain(*probe)
+	require.NoError(t, err)
+	docSize := size.Of(doc)
+	require.Greater(t, syftSize, docSize,
+		"fixture must exercise the gap where Syft's model is larger than the converted document")
+
+	cataloger := syftsource.SBOMCatalogerFunc(func(_ context.Context, _ source.Source, _ *syft.CreateSBOMConfig) (*sbom.SBOM, error) {
+		return newSyftSBOM(), nil
+	})
+
+	t.Run("accepts SBOM when converted document fits within maxSBOMSize", func(t *testing.T) {
+		// Limit between docSize and syftSize: passes when measuring the converted document,
+		// fails as TooLarge if Syft's internal model is measured instead.
+		limit := docSize
+		adapter := NewSyftAdapter(10*time.Second, 1<<30, limit, false, nil).WithCataloger(cataloger)
+
+		domainSBOM, err := adapter.CreateSBOM(context.Background(), "test", "", host+"/test-image:latest", domain.RegistryOptions{InsecureUseHTTP: true})
+		require.NoError(t, err)
+		assert.Equal(t, helpersv1.Learning, domainSBOM.Status)
+		assert.Equal(t, fmt.Sprintf("%d", docSize), domainSBOM.Annotations[helpersv1.ResourceSizeMetadataKey])
+		assert.NotNil(t, domainSBOM.Content)
+		assert.NotContains(t, domainSBOM.Annotations, domain.StatusReasonAnnotationKey)
+	})
+
+	t.Run("marks SBOM TooLarge with nil Content when converted document exceeds maxSBOMSize", func(t *testing.T) {
+		limit := docSize - 1
+		adapter := NewSyftAdapter(10*time.Second, 1<<30, limit, false, nil).WithCataloger(cataloger)
+
+		domainSBOM, err := adapter.CreateSBOM(context.Background(), "test", "", host+"/test-image:latest", domain.RegistryOptions{InsecureUseHTTP: true})
+		require.NoError(t, err)
+		assert.Equal(t, helpersv1.TooLarge, domainSBOM.Status)
+		assert.Nil(t, domainSBOM.Content, "TooLarge verdict must not carry the oversized SBOM document")
+		assert.Equal(t, fmt.Sprintf("%d", docSize), domainSBOM.Annotations[helpersv1.ResourceSizeMetadataKey])
+		assert.Equal(t, domain.ReasonSBOMTooLarge, domainSBOM.Annotations[domain.StatusReasonAnnotationKey])
+		assert.Equal(t, fmt.Sprintf("%d", limit), domainSBOM.Annotations[domain.MaxSBOMSizeAnnotationKey])
+	})
+
+	t.Run("returns Incomplete and error when conversion fails", func(t *testing.T) {
+		badCataloger := syftsource.SBOMCatalogerFunc(func(_ context.Context, _ source.Source, _ *syft.CreateSBOMConfig) (*sbom.SBOM, error) {
+			return &sbom.SBOM{Source: source.Description{Metadata: math.NaN()}}, nil
+		})
+		adapter := NewSyftAdapter(10*time.Second, 1<<30, 1<<30, false, nil).WithCataloger(badCataloger)
+
+		domainSBOM, err := adapter.CreateSBOM(context.Background(), "test", "", host+"/test-image:latest", domain.RegistryOptions{InsecureUseHTTP: true})
+		require.Error(t, err)
+		assert.Equal(t, helpersv1.Incomplete, domainSBOM.Status)
+		assert.Nil(t, domainSBOM.Content)
+	})
 }
