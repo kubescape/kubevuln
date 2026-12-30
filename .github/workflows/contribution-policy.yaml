@@ -39,4 +39,4 @@ jobs:
       - uses: kubescape/workflows/.github/actions/contribution-policy@67783bb0d4d170dfd3e4e49703d76dda44e39ca1
         with:
           start: ${{ vars.CONTRIBUTION_POLICY_START }}
-          kubevuln-pilot: 'true'
+          assignment-pilot: 'true'
