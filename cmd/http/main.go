@@ -232,6 +232,19 @@ func main() {
 		relevancyProvider = adapters.NewMockRelevancyAdapter()
 	}
 	service := services.NewScanService(sbomAdapter, storage, cveAdapter, storage, platform, relevancyProvider, c.Storage, c.VexGeneration, !c.NodeSbomGeneration, c.StoreFilteredSbom, c.PartialRelevancy)
+	if c.VEXSourceController {
+		if storage == nil {
+			logger.L().Ctx(ctx).Fatal("VEXSource controller requires storage")
+			return
+		}
+		subscriptions, err := vexsource.NewSubscriptions(storage.DynamicClient, c.Namespace)
+		if err != nil {
+			logger.L().Ctx(ctx).Fatal("initializing VEXSource controller", helpers.Error(err))
+			return
+		}
+		service.SetVEXSubscriptions(subscriptions)
+		go subscriptions.Run(ctx)
+	}
 	if len(c.VEXSources) > 0 {
 		sources := make([]vexsource.Source, 0, len(c.VEXSources))
 		for _, source := range c.VEXSources {

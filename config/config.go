@@ -97,6 +97,7 @@ type Config struct {
 	CVEMatchingMode         CVEMatchingMode   `mapstructure:"cveMatchingMode"`
 	TrustedVendors          []string          `mapstructure:"trustedVendors"` // distro slugs trusted in adaptive mode; empty/unset reverts to defaultTrustedVendors
 	VexGeneration           bool              `mapstructure:"vexGeneration"`
+	VEXSourceController     bool              `mapstructure:"vexSourceController"`
 	VEXSources              []VEXSourceConfig `mapstructure:"vexSources"`
 
 	// MatchUpstreamKernelHeaders keeps the matches kernel-header packages get through the
@@ -162,6 +163,7 @@ func LoadConfig(path string) (Config, error) {
 		"riskAcceptance",
 		"storage",
 		"storeFilteredSbom",
+		"vexSourceController",
 		"sbomReusePolicyFile",
 	} {
 		if err := v.BindEnv(key); err != nil {

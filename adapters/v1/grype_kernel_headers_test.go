@@ -204,6 +204,11 @@ func TestGrypeAdapter_ScanSBOMWithVEX_KernelHeaders(t *testing.T) {
 	// the ignore rules' matches first, then the VEX document's, as in the grype CLI
 	assert.Equal(t, []findingKey{{kernelCVE, "linux-libc-dev"}, {kernelCVE, "linux-perf"}}, ignored)
 	vexRule := got.Content.IgnoredMatches[1].AppliedIgnoreRules[0]
+	require.Equal(t, "ExternalVEX", vexRule.SourceKind)
+	require.Regexp(t, "^sha256:[0-9a-f]{64}#/statements/1$", vexRule.SourceName)
+	require.Equal(t, "not_affected", vexRule.FixState)
+	require.Equal(t, "vulnerable_code_not_present", vexRule.Justification)
+	require.Equal(t, got.Content, RestoreSuppressedMatches(got.Content))
 	assert.Nil(t, vexRule.Package, "the VEX document, not a kernel-header rule, ignored linux-perf")
 }
 

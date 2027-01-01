@@ -411,9 +411,8 @@ func buildIgnoreRules(m v1beta1.Match, matched []armotypes.VulnerabilityExceptio
 		if status != "" {
 			// FixState is repurposed here to carry the SecurityException's status vocabulary
 			// (not_affected/fixed/affected) rather than Grype's native fix-state vocabulary.
-			// This is safe because every reader of FixState gates on SourceKind being a
-			// SecurityException/ClusterSecurityException first — native Grype ignore rules
-			// never set SourceKind, so they're unaffected.
+			// Readers check SourceKind to distinguish exception statuses, external
+			// VEX assessments and native Grype ignore rules.
 			rule.FixState = status
 		}
 		if status == string(sev1beta1.VulnerabilityStatusAffected) {
@@ -592,7 +591,7 @@ func isExceptionSourcedIgnore(im v1beta1.IgnoredMatch) bool {
 		return false
 	}
 	for _, r := range im.AppliedIgnoreRules {
-		if r.Package != nil {
+		if r.Package != nil || r.SourceKind == domain.ExternalVEXSourceKind {
 			return false
 		}
 		if r.SourceKind == "SecurityException" || r.SourceKind == "ClusterSecurityException" {
@@ -602,10 +601,8 @@ func isExceptionSourcedIgnore(im v1beta1.IgnoredMatch) bool {
 		// one delivered by the backend rather than a CRD. buildIgnoreRules still stamps whatever
 		// provenance that policy did carry onto the rule, so a rule holding any of it is ours.
 		//
-		// These four are safe to key on because grypeToDomainIgnoredMatchesAppliedIgnoreRules
-		// copies only Vulnerability, FixState and Package off a Grype rule, so nothing Grype
-		// produces can set them. FixState is deliberately not among them: Grype does set it, in
-		// its own fix-state vocabulary, so a rule carrying only that is not evidence of us.
+		// External VEX also carries provenance and is excluded above. Ordinary
+		// Grype rules may have a fix state without being an exception.
 		if r.SourceName != "" || r.SourceNamespace != "" || r.Justification != "" || r.ImpactStatement != "" {
 			continue
 		}

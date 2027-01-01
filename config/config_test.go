@@ -396,6 +396,7 @@ func TestLoadConfigEnvOnlyFieldsWithoutDefaults(t *testing.T) {
 		{"storage", "STORAGE", "true", func(c Config) bool { return c.Storage }},
 		{"keepLocal", "KEEPLOCAL", "true", func(c Config) bool { return c.KeepLocal }},
 		{"riskAcceptance", "RISKACCEPTANCE", "true", func(c Config) bool { return c.RiskAcceptance }},
+		{"vexSourceController", "VEXSOURCECONTROLLER", "true", func(c Config) bool { return c.VEXSourceController }},
 		{"storeFilteredSbom", "STOREFILTEREDSBOM", "true", func(c Config) bool { return c.StoreFilteredSbom }},
 		{"nodeSbomGeneration", "NODESBOMGENERATION", "true", func(c Config) bool { return c.NodeSbomGeneration }},
 		{"partialRelevancy", "PARTIALRELEVANCY", "true", func(c Config) bool { return c.PartialRelevancy }},

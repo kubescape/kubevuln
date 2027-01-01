@@ -186,23 +186,19 @@ statement depends on where the suppression came from. `ignoredMatchAssessment` i
 | `SecurityException` with `fixed` status | `fixed` | cleared, justification cleared |
 | `SecurityException` with `affected` status | `affected` | cleared, action statement records the accepted risk |
 | backend-delivered exception policy | `not_affected` | `Vulnerability was ignored by an exception policy` |
+| external VEX with `fixed` status | `fixed` | cleared, justification cleared |
 | anything else | `not_affected` | `Vulnerability was ignored by an external VEX document or scanner configuration` |
 
 A `SecurityException` carrying a justification or impact statement of its own has those
 copied onto the statement, and an unrecognised status falls back to the safe
 `not_affected` shape rather than being propagated.
 
-The bottom two rows are worth separating carefully. Backend-delivered exception policies
-suppress through the same code path as CRDs but never go through `buildPolicy`, so they
-carry no `sourceKind` and their ignore rule carries no `SourceKind`. Provenance is
-recovered from rule *shape* instead: kubevuln writes exactly one rule per suppression and
-never sets `Package`, while Grype expresses its own ignore rules in terms of a package, so
-a rule with a package did not come from us. Only rules failing that test get the "external
-VEX document or scanner configuration" wording.
-
-Grype-applied external VEX documents also produce that last row. Their ignored matches do
-not carry the provenance signature written by `ApplySecurityExceptions`, so they remain
-distinguishable from kubevuln-managed exception suppressions during cache reconciliation.
+A backend policy may leave only the vulnerability ID on an ignore rule.
+Grype's package rules carry a package, while an external VEX rule carries
+`SourceKind: ExternalVEX` even without a package. This keeps both distinct from
+kubevuln-managed exceptions during cache reconciliation. Generated VEX statements
+retain the external source reference in their status notes and copy a valid OpenVEX
+justification for a `not_affected` assessment.
 
 ## Relevancy
 
@@ -329,7 +325,6 @@ impact statement and the action statement are checked, since a statement last wr
 CVE identifier in `@id` and the data source URL in `name`. They are normalised in place so
 the dedup, which keys on `name`, finds them instead of appending a duplicate for each.
 
-## External VEX ingestion
 **Old image products.** Statements written before the image purl followed the `oci` type
 name the image the old way: the last path segment, tag or digest included, as the name, and
 the parent path as `repository_url`. Grype matches no image to that, and since statements
@@ -343,7 +338,9 @@ registry, with or without `library/`), and so are those of the container's store
 and subcomponents are kept, and a product naming another image or belonging to another
 author is left alone. Nothing is rewritten for a reference that does not parse.
 
-## External VEX ingestion status
+## External VEX ingestion
+
+### Static URLs
 
 External feeds are configured in `clusterData.json` through `vexSources`, or with the same
 JSON array in the `VEXSOURCES` environment variable (see [CONFIGURATION.md](CONFIGURATION.md)). Each entry
@@ -390,15 +387,59 @@ external sources are enabled.
 | [`internal/csafresolve`](../internal/csafresolve) | resolve CSAF composite product identifiers into package URLs compatible with Grype's matching behavior |
 | `GrypeAdapter.ScanSBOMWithVEX` | apply staged external VEX documents during Grype scanning |
 
-This is scan-service orchestration for statically configured feeds; it does not yet add the
-namespaced `VEXSource` CRD, controller, or periodic refresh loop proposed in
-[#387](https://github.com/kubescape/kubevuln/issues/387). The safe fetch, validation,
-staging, normalization, and Grype application layers remain independently reusable.
+### VEXSource subscriptions
 
-The "ignored by an external VEX document or scanner configuration" impact statement
-described [above](#how-a-status-is-chosen) is now produced by Grype-applied external VEX
-suppressions. Those ignored matches remain distinguishable from kubevuln's own
-`SecurityException` suppression records.
+Enable `capabilities.vexSources=enable` in the Kubescape Helm chart with storage and
+vulnerability scanning enabled. This sets `vexSourceController: true` in kubevuln and
+enables the operator watcher. Existing installations must install the chart's
+`vexsources.kubescape.io` CRD before enabling the capability.
+
+Only trusted administrators should be able to write sources or their status in the
+installation namespace. Image manifests can be shared across workload namespaces.
+A source in another namespace has no effect.
+
+```yaml
+apiVersion: kubescape.io/v1beta1
+kind: VEXSource
+metadata:
+  name: vendor
+  namespace: kubescape
+spec:
+  url: https://vendor.example.com/advisory.json
+  format: csaf
+  imageMatch: ["registry.example.com/team/*", "docker.io/library/alpine"]
+  refreshInterval: 6h
+```
+
+Use one public HTTPS JSON document per source, up to 512 KiB. Keep credentials out
+of URLs. The controller uses the same fetch and validation checks as static URLs.
+It does not crawl directories or verify vendor signatures. The default format is
+`openvex`. Set the refresh interval in whole minutes or hours from `5m` to `24h`
+(default `6h`). Use exact normalized repositories or prefixes ending in `/*`.
+For example, `alpine:3.17` matches `docker.io/library/alpine`. Tags and digests
+do not affect this scope check. Grype still has to match the actual product and CVE.
+
+Kubevuln stores one validated document, its SHA-256 digest and its expiry in
+`VEXSource.status`. An edit invalidates the previous generation. Failed refreshes
+clear the snapshot, and a silent controller leaves it usable for at most two
+intervals after the last successful fetch. The operator requests an image rescan
+at startup and when the usable set changes, including expiry and deletion. Results
+already in storage change when rescanned. Delete sources and let the rescan finish
+before turning off subscriptions.
+
+Each scan reads current sources once for both full and filtered SBOMs. Static
+URLs come first, followed by subscriptions in name order. Identical documents
+of the same format are applied once. Grype determines which overlapping statement
+matches. The pinned version picks the first chronological matching OpenVEX
+statement and the newest matching CSAF advisory. When formats overlap, the
+existing order of format groups applies.
+
+Find the assessment in `ignoredMatches[].appliedIgnoreRules[]`. A rule with
+`sourceKind: ExternalVEX` carries the status in `fixState` and a content reference
+in `sourceName`, such as `kubescape/vendor@sha256:<digest>#/vulnerabilities/0`.
+OpenVEX uses `#/statements/<index>`. Static URLs use only the digest and pointer.
+The index is zero-based. The reference identifies a revision even after a refresh,
+but the source keeps only the current document.
 
 ## Troubleshooting
 
@@ -408,7 +449,12 @@ nothing, so silence is expected rather than a symptom. On a running pod,
 `vexGenerationEnabled` in [`/v1/diagnostics`](API.md#diagnostics) reports whether both are
 in effect.
 
-**External VEX feeds seem to have no effect.** `externalVEXSources` in
+**A subscription has no effect.** Check `kubectl get vexsources -n kubescape`
+in the installation namespace. Check the ready flag, observed generation, expiry
+and image scope. A failed list or an unusable source leaves findings visible unless
+another policy applies.
+
+**Static VEX feeds seem to have no effect.** `externalVEXSources` in
 [`/v1/diagnostics`](API.md#diagnostics) is the number of feeds the pod loaded from
 `vexSources` or `VEXSOURCES`. If it is `0`, the feeds were never configured. Otherwise,
 [`/metrics`](API.md#metrics) shows where they stop: a growing
