@@ -3,11 +3,16 @@ package v1
 import (
 	"context"
 	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/registry"
+	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/kubevuln/core/domain"
 	pb "github.com/kubescape/kubevuln/pkg/sbomscanner/v1/proto"
 	"github.com/stretchr/testify/assert"
@@ -15,6 +20,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	// Register the same driver as cmd/sbom-scanner for real Syft cataloging.
+	_ "modernc.org/sqlite"
 )
 
 func startIntegrationServer(t *testing.T, opts ...ServerOption) (*sbomScannerClient, *grpc.Server, string) {
@@ -189,4 +196,33 @@ func TestNewSBOMScannerClient_CancelableReadinessWait(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Nil(t, client)
 	assert.Less(t, elapsed, 5*time.Second, "readiness wait must return on the caller's context, not on the readiness timeout")
+}
+
+func TestIntegration_APKOwnership(t *testing.T) {
+	reg := httptest.NewServer(registry.New())
+	defer reg.Close()
+	img, err := crane.Image(map[string][]byte{
+		"lib/apk/db/installed": []byte("P:busybox\nV:1.36.1-r5\nA:x86_64\nI:7\no:busybox\nF:bin\nR:busybox\n\n" +
+			"P:empty\nV:1.0-r0\nA:x86_64\nI:0\no:empty\n\n"),
+		"bin/busybox": []byte("busybox"),
+	})
+	require.NoError(t, err)
+	ref := strings.TrimPrefix(reg.URL, "http://") + "/app:v1"
+	require.NoError(t, crane.Push(img, ref))
+	client, srv, _ := startIntegrationServer(t)
+	defer srv.Stop()
+	defer func() { assert.NoError(t, client.Close()) }()
+	req := ScanRequest{ImageID: ref, ImageTag: ref, MaxImageSize: 512 << 20, MaxSBOMSize: 20 << 20,
+		Options: domain.RegistryOptions{InsecureUseHTTP: true}, Timeout: time.Minute}
+	result, err := client.CreateSBOM(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, helpersv1.Learning, result.Status, result.ErrorMessage)
+	require.NotNil(t, result.SyftDocument)
+	require.True(t, result.APKSizeChecked)
+	req.MaxSBOMSize = 1
+	result, err = client.CreateSBOM(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, helpersv1.TooLarge, result.Status)
+	require.Nil(t, result.SyftDocument)
+	require.False(t, result.APKSizeChecked)
 }

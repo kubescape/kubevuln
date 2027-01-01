@@ -182,6 +182,9 @@ func (s *SidecarSBOMAdapter) CreateSBOM(ctx context.Context, name, imageID, imag
 
 	if result.SyftDocument != nil {
 		domainSBOM.Content = result.SyftDocument
+		if result.APKSizeChecked {
+			domainSBOM.Annotations[domain.APKOwnershipAnnotation] = domain.APKOwnershipSizeChecked
+		}
 	}
 
 	if result.ErrorMessage != "" && result.Status != helpersv1.Learning && result.Status != helpersv1.TooLarge {

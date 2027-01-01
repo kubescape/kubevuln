@@ -32,6 +32,10 @@ type ExceptionStats struct {
 
 // CVEManifest contains a JSON CVE report manifest with some metadata
 type CVEManifest struct {
+	// Runtime binaries that could not be checked by the supplemental matcher.
+	// Only needed while updating the local VEX document for this scan.
+	UncheckedBinaryPURLs map[string]bool `json:"-"`
+
 	// CreateOnly protects an existing report when fresh matching used an
 	// incomplete exception set. It is a write constraint, never report data.
 	CreateOnly bool `json:"-"`

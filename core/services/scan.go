@@ -487,6 +487,12 @@ func (s *ScanService) ScanCP(mainCtx context.Context) error {
 			}
 		}
 
+		// The inventory may have been replaced since the image cache check.
+		// Both scans must use the ownership evidence of the inventory we filter.
+		if cve.Content != nil && !domain.MatchesAPKOwnership(cve.Annotations, sbom.Annotations) {
+			cve = domain.CVEManifest{}
+		}
+
 		vexBatch := s.ingestExternalVEX(ctx)
 		var vexDocuments []vexbatch.Document
 		if vexBatch != nil {
@@ -1102,6 +1108,10 @@ func (s *ScanService) refreshCachedCVESummary(ctx context.Context, cve domain.CV
 				if err != nil {
 					return fmt.Errorf("getting cached relevancy CVE %q: %w", name, err)
 				}
+				// A refreshed image report can outlive an earlier runtime scan.
+				if cvep.Annotations[domain.APKOwnershipAnnotation] != cve.Annotations[domain.APKOwnershipAnnotation] {
+					cvep = domain.CVEManifest{}
+				}
 			}
 		}
 	}
@@ -1415,7 +1425,8 @@ func filterSBOM(sbom domain.SBOM, instanceID instanceidhandler.IInstanceID, wlid
 		return domain.SBOM{}, fmt.Errorf("getting slug from instance id: %w", err)
 	}
 	filteredSBOM := domain.SBOM{
-		Name: name,
+		FullInventory: &sbom,
+		Name:          name,
 		Annotations: map[string]string{
 			helpersv1.CompletionMetadataKey:    completion,
 			helpersv1.ToolVersionMetadataKey:   sbom.SBOMCreatorVersion,

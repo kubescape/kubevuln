@@ -79,16 +79,8 @@ func versionHasPrefix(v, prefix string) bool {
 	return !('0' <= next && next <= '9' || 'a' <= next && next <= 'z' || 'A' <= next && next <= 'Z')
 }
 
-// unownedBinaries returns the binary packages that demonstrably no OS package owns:
-// each has a location, and none of its locations is in an OS package's file list.
-// That only holds when the file lists are the whole ownership inventory, so it
-// returns none when one of them is missing (see osPackageFiles) or no OS package
-// lists any file. The SBOMs kubevuln and node-agent generate went through
-// v1beta1.StripSBOM, which removes the lists and the installed sizes but keeps the
-// package-to-file relationships syft made from the lists. Without the size a missing list
-// goes unnoticed, so the relationships only stand in for the lists when every OS package
-// is an APK: its files are lines of its own database record, while syft can keep an RPM or
-// a deb whose list it could not read.
+// unownedBinaries requires original file lists or size-checked APK relationships.
+// Without the latter a stripped zero size cannot identify an empty package.
 func unownedBinaries(catalog *syftPkg.Collection, relationships []artifact.Relationship, packages []pkg.Package) []pkg.Package {
 	if catalog == nil {
 		return nil
@@ -100,6 +92,10 @@ func unownedBinaries(catalog *syftPkg.Collection, relationships []artifact.Relat
 	// leaving the loop early would leak its goroutine and the collection with it.
 	for p := range catalog.Enumerate() {
 		if !inventoryComplete || !isOSPackageType(p.Type) {
+			continue
+		}
+		if p.Type == syftPkg.ApkPkg && len(relationships) == 0 {
+			inventoryComplete = false
 			continue
 		}
 		onlyAPKs = onlyAPKs && p.Type == syftPkg.ApkPkg

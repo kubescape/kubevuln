@@ -1043,6 +1043,13 @@ func TestAPIServerStore_storeVEX_updateRestoresNotAffected(t *testing.T) {
 	cveManifestFiltered := tools.FileToCVEManifest("testdata/nginx-cve-filtered.json")
 	require.NotEmpty(t, cveManifestFiltered.Content.Matches)
 
+	// Add a binary beside the vendor packages in the Nginx fixture.
+	binary := cveManifestFiltered.Content.Matches[0]
+	binary.Artifact.PURL = "pkg:generic/node@18.0.0"
+	binary.Artifact.Type = "binary"
+	cveManifest.Content.Matches = append(cveManifest.Content.Matches, binary)
+	cveManifestFiltered.Content.Matches = append(cveManifestFiltered.Content.Matches, binary)
+
 	a := NewFakeAPIServerStorage("kubescape")
 
 	ctx := context.TODO()
@@ -1075,6 +1082,30 @@ func TestAPIServerStore_storeVEX_updateRestoresNotAffected(t *testing.T) {
 	emptyContent := *cveManifestFiltered.Content
 	emptyContent.Matches = nil
 	emptyFiltered.Content = &emptyContent
+
+	// If both reports omit a previous finding because APK ownership
+	// could not be verified, the component may still be loaded.
+	unchecked := cveManifest
+	unchecked.Content = &emptyContent
+	unchecked.Annotations = map[string]string{
+		helpersv1.ImageIDMetadataKey:  cveManifest.Annotations[helpersv1.ImageIDMetadataKey],
+		domain.APKOwnershipAnnotation: domain.APKOwnershipUnknown,
+	}
+	runtime := emptyFiltered
+	runtime.UncheckedBinaryPURLs = map[string]bool{binary.Artifact.PURL: true}
+	require.NoError(t, a.StoreVEX(ctx, unchecked, runtime, false))
+	after, err := a.StorageClient.OpenVulnerabilityExchangeContainers(a.Namespace).Get(ctx, cveManifest.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	var stillAffected []v1beta1.Statement
+	for _, stmt := range after.Spec.Statements {
+		if stmt.Status == v1beta1.Status(vex.StatusAffected) {
+			stillAffected = append(stillAffected, stmt)
+		} else {
+			assert.Empty(t, stmt.ActionStatement)
+		}
+	}
+	require.Len(t, stillAffected, 1, "only the retained binary missed its supplemental check")
+	assert.True(t, statementHasPURL(stillAffected[0].Products, binary.Artifact.PURL))
 
 	require.NoError(t, a.StoreVEX(ctx, cveManifest, emptyFiltered, false))
 

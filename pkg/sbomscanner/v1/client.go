@@ -176,6 +176,7 @@ func (c *sbomScannerClient) CreateSBOM(ctx context.Context, req ScanRequest) (*S
 			return nil, fmt.Errorf("failed to deserialize SBOM document: %w", err)
 		}
 		result.SyftDocument = &doc
+		result.APKSizeChecked = resp.ApkSizeChecked
 	}
 
 	return result, nil

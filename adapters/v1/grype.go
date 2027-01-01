@@ -34,6 +34,7 @@ import (
 	"github.com/anchore/grype/grype/presenter/models"
 	"github.com/anchore/grype/grype/vulnerability"
 	syftPkg "github.com/anchore/syft/syft/pkg"
+	syftSBOM "github.com/anchore/syft/syft/sbom"
 	"github.com/anchore/syft/syft/source"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -585,13 +586,13 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 	if err != nil {
 		return domain.CVEManifest{}, err
 	}
+	unknownAPK := false
 	if g.matchingMode == config.CVEMatchingAdaptive && useDefaultMatchers {
-		// A trusted vendor's feed covers what its OS packages installed. A binary no
-		// OS package owns (a Node.js or Go binary copied into /usr/local/bin, a JDK
-		// unpacked from a tarball) is in no vendor feed, and only the stock matcher's
-		// CPE matching can find its vulnerabilities, as it does with grype's CLI
-		// defaults. Owned binaries stay without CPE matching.
-		if unowned := unownedBinaries(s.Artifacts.Packages, s.Relationships, packages); len(unowned) > 0 {
+		// Only binaries present in this scan are eligible for the extra
+		// pass. Decide ownership against the whole image in both scans.
+		var unowned []pkg.Package
+		unowned, unknownAPK = adaptiveBinaries(sbom, s, packages)
+		if len(unowned) > 0 {
 			cpeMatcher := grype.VulnerabilityMatcher{
 				VulnerabilityProvider: store,
 				Matchers:              []match.Matcher{stock.NewStockMatcher(stock.MatcherConfig{UseCPEs: true})},
@@ -655,6 +656,26 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 	// when adaptive mode actually downgraded this scan to a trusted vendor's
 	// feed, flag the matched vendor distro as well.
 	annotations[CVEMatchingModeMetadataKey] = string(g.matchingMode)
+	var uncheckedBinaries map[string]bool
+	if sbom.FullInventory != nil {
+		// The runtime report depends on the full inventory, even if no
+		// binary survived filtering. Never certify the subset itself.
+		delete(annotations, domain.APKOwnershipAnnotation)
+		if evidence := sbom.FullInventory.Annotations[domain.APKOwnershipAnnotation]; evidence != "" {
+			annotations[domain.APKOwnershipAnnotation] = evidence
+		}
+	}
+	if unknownAPK {
+		annotations[domain.APKOwnershipAnnotation] = domain.APKOwnershipUnknown
+		if sbom.FullInventory != nil {
+			uncheckedBinaries = make(map[string]bool)
+			for _, p := range packages {
+				if p.Type == syftPkg.BinaryPkg && p.PURL != "" && len(p.CPEs) > 0 {
+					uncheckedBinaries[p.PURL] = true
+				}
+			}
+		}
+	}
 	if g.matchingMode == config.CVEMatchingAdaptive && useDefaultMatchers && dist != nil {
 		annotations[VendorTrustedMatchMetadataKey] = dist.Type.String()
 	}
@@ -663,15 +684,52 @@ func (g *GrypeAdapter) scanSBOM(ctx context.Context, sbom domain.SBOM, documents
 		helpers.String("name", sbom.Name),
 		helpers.Int("vulnerabilities", len(vulnerabilityResults.Matches)))
 	return domain.CVEManifest{
-		ReportCreatedAt:    reportCreatedAt,
-		Name:               sbom.Name,
-		SBOMCreatorVersion: sbom.SBOMCreatorVersion,
-		CVEScannerVersion:  g.Version(),
-		CVEDBVersion:       dbVersionOf(status),
-		Annotations:        annotations,
-		Labels:             maps.Clone(sbom.Labels),
-		Content:            vulnerabilityResults,
+		ReportCreatedAt:      reportCreatedAt,
+		UncheckedBinaryPURLs: uncheckedBinaries,
+		Name:                 sbom.Name,
+		SBOMCreatorVersion:   sbom.SBOMCreatorVersion,
+		CVEScannerVersion:    g.Version(),
+		CVEDBVersion:         dbVersionOf(status),
+		Annotations:          annotations,
+		Labels:               maps.Clone(sbom.Labels),
+		Content:              vulnerabilityResults,
 	}, nil
+}
+
+// Runtime filtering can remove a package and all evidence of its files.
+// A retained binary still needs the same ownership decision as in the full
+// image. A stored subset without its original inventory cannot make it.
+func adaptiveBinaries(input domain.SBOM, inventory *syftSBOM.SBOM, candidates []pkg.Package) ([]pkg.Package, bool) {
+	_, filtered := input.Annotations[helpersv1.InstanceIDMetadataKey]
+	if filtered {
+		if input.FullInventory == nil || input.FullInventory.Content == nil {
+			return nil, false
+		}
+		input = *input.FullInventory
+		if _, subset := input.Annotations[helpersv1.InstanceIDMetadataKey]; subset {
+			return nil, false
+		}
+	}
+	// Older producers and imports cannot attest to the APK records before
+	// stripping. Remember this gap on the report for cache and VEX updates.
+	if input.Imported() || input.Annotations[domain.APKOwnershipAnnotation] != domain.APKOwnershipSizeChecked {
+		for _, p := range input.Content.Artifacts {
+			if p.Type == string(syftPkg.ApkPkg) {
+				return nil, true
+			}
+		}
+	}
+	if filtered {
+		if !slices.ContainsFunc(candidates, func(p pkg.Package) bool { return p.Type == syftPkg.BinaryPkg }) {
+			return nil, false
+		}
+		full, err := domainToSyft(*input.Content)
+		if err != nil {
+			return nil, false
+		}
+		inventory = full
+	}
+	return unownedBinaries(inventory.Artifacts.Packages, inventory.Relationships, candidates), false
 }
 
 // resolveUseDefaultMatchers decides, for a single scan, whether to use Grype's
@@ -848,7 +906,7 @@ func applyExternalVEX(
 
 // Increment when Kubevuln's matching policy changes results without a change
 // to the Grype version, vulnerability database, or configured matching mode.
-const grypeMatchingPolicyRevision = "2"
+const grypeMatchingPolicyRevision = "3"
 
 // Version returns Grype's version which is used to tag CVE manifests. It includes every
 // setting that changes the results, since the cache reuses a manifest of the same version.
