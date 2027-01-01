@@ -13,7 +13,7 @@ on:
 
 permissions: {}
 
-# The three-assignment limit is per repository. Preserve queued commands.
+# Serialize assignment and PR limit checks without dropping queued commands.
 # queue: max is supported: https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency#example-queueing-multiple-pending-runs
 concurrency:
   group: contribution-policy
@@ -34,7 +34,7 @@ jobs:
       pull-requests: write
       checks: write
     steps:
-      # Before activation, verify this pinned action commit is on kubescape/workflows main.
+      # Enable assignment-pilot only after governance approval and a reviewed workflows/main pin.
       # No checkout: contributor code is never executed by this privileged job.
       - uses: kubescape/workflows/.github/actions/contribution-policy@67783bb0d4d170dfd3e4e49703d76dda44e39ca1
         with:

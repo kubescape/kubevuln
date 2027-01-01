@@ -6,7 +6,6 @@ on:
     paths-ignore:
       - '**/*.md'
       - '*.yaml'
-      - '.github/workflows/*'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
