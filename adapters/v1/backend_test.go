@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -1779,45 +1780,109 @@ func TestHttpPostWithContext_Accepts2xxResponses(t *testing.T) {
 	}
 }
 
-// TestBackendAdapter_PostResults_429RateLimitLogging verifies that postResults detects 429 rate-limiting errors and logs vendor guidance.
-// The Retry-After exceeds postResults' retry budget, so the first response is final.
-func TestBackendAdapter_PostResults_429RateLimitLogging(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Retry-After", "120")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte("quota exceeded"))
-	}))
-	defer ts.Close()
-	backend := &BackendAdapter{}
-
+func TestBackendAdapter_PostResults_RateLimitLogging(t *testing.T) {
 	report := v1.ScanResultReport{
 		Designators: identifiers.PortalDesignator{
-			Attributes: map[string]string{
-				identifiers.AttributeCustomerGUID: "test-guid",
-			},
+			Attributes: map[string]string{identifiers.AttributeCustomerGUID: "test-guid"},
 		},
 	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusTooManyRequests, "quota\texceeded"},
+		{http.StatusServiceUnavailable, "upstream 429\nToo Many Requests"},
+		{http.StatusBadRequest, "invalid item 429"},
+		{http.StatusForbidden, "Too Many Requests"},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.status == http.StatusTooManyRequests || tc.status == http.StatusServiceUnavailable {
+					// Exceed the retry budget so the wrapped first error is final.
+					w.Header().Set("Retry-After", "120")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer ts.Close()
 
-	// Capture logger output to verify the rate-limit guidance log message
-	oldStderr := os.Stderr
-	r, w, _ := os.Pipe()
-	os.Stderr = w
-	logger.InitLogger("pretty")
+			oldStderr := os.Stderr
+			r, w, err := os.Pipe()
+			require.NoError(t, err)
+			defer r.Close()
+			os.Stderr = w
+			logger.InitLogger("pretty")
+			defer func() {
+				os.Stderr = oldStderr
+				logger.InitLogger("pretty")
+			}()
 
-	err := backend.postResults(context.Background(), report, ts.URL, "nginx:latest", "wlid://cluster-a/namespace-b/deployment-c")
+			backend := &BackendAdapter{}
+			err = backend.postResults(context.Background(), report, ts.URL, "nginx:latest", "wlid")
+			require.NoError(t, w.Close())
+			output, readErr := io.ReadAll(r)
+			require.NoError(t, readErr)
+			var statusErr *reportHTTPError
+			require.ErrorAs(t, err, &statusErr)
+			assert.EqualError(t, statusErr, fmt.Sprintf("received status code: %d, body: %q", tc.status, tc.body))
+			const guidance = "failed sending vulnerabilities report due to rate limiting"
+			if tc.status == http.StatusTooManyRequests {
+				assert.Contains(t, string(output), guidance)
+			} else {
+				assert.NotContains(t, string(output), guidance)
+				assert.Contains(t, string(output), "failed posting to event")
+			}
+		})
+	}
+}
 
-	_ = w.Close()
-	os.Stderr = oldStderr
-	logger.InitLogger("pretty")
+// The first response is throttled. If a retry starts, it blocks until cancellation.
+type throttledHTTPClient struct {
+	retryAfter string
+	calls      int
+}
 
-	var buf bytes.Buffer
-	_, _ = io.Copy(&buf, r)
-	logOutput := buf.String()
+func (c *throttledHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	c.calls++
+	if c.calls > 1 {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	return &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Retry-After": {c.retryAfter}},
+		Body:       io.NopCloser(strings.NewReader("quota exceeded")),
+	}, nil
+}
 
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "429")
-	assert.Contains(t, err.Error(), "quota exceeded")
-	assert.Contains(t, logOutput, "failed sending vulnerabilities report due to rate limiting (429 Too Many Requests)")
+func TestHttpPostWithContext_CancelledRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		retryAfter string
+		wantCalls  int
+	}{
+		{"during backoff", "30", 1},
+		{"during next request", "1", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				client := &throttledHTTPClient{retryAfter: tc.retryAfter}
+				_, err := httpPostWithContext(ctx, client, "https://example.invalid", nil, nil, time.Minute)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, tc.wantCalls, client.calls)
+				var statusErr *reportHTTPError
+				if tc.wantCalls == 1 {
+					require.ErrorAs(t, err, &statusErr)
+					assert.Equal(t, http.StatusTooManyRequests, statusErr.statusCode)
+					assert.Equal(t, "quota exceeded", statusErr.body)
+				} else {
+					assert.False(t, errors.As(err, &statusErr), "the previous 429 is stale")
+				}
+			})
+		})
+	}
 }
 
 func TestParseRetryAfter(t *testing.T) {

@@ -3,7 +3,9 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -179,8 +181,8 @@ func (a *BackendAdapter) postResults(
 
 	resp, err := a.getBackendClient().HttpPost(ctx, a.getHTTPClient(), urlBase.String(), a.getRequestHeaders(), payload, 60*time.Second)
 	if err != nil {
-		errStr := err.Error()
-		if strings.Contains(errStr, "429") || strings.Contains(errStr, "Too Many Requests") {
+		var statusErr *reportHTTPError
+		if errors.As(err, &statusErr) && statusErr.statusCode == http.StatusTooManyRequests {
 			logger.L().Ctx(ctx).Error("failed sending vulnerabilities report due to rate limiting (429 Too Many Requests). Please ask your vendor for support",
 				helpers.Error(err),
 				helpers.String("image", imagetag),
