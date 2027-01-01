@@ -2958,6 +2958,38 @@ func TestScanService_ScanCVE_CacheHit_AddedExceptionSuppresses(t *testing.T) {
 	assert.Equal(t, "CVE-A", stored.Content.IgnoredMatches[0].Match.Vulnerability.ID)
 }
 
+func TestScanService_CacheHit_PackageVariants(t *testing.T) {
+	repo := repositories.NewFakeAPIServerStorage("storage")
+	platform := &recordingPlatform{exceptions: exceptionPolicyForTest("CVE-A")}
+	s, sbomVer, scannerVer, dbVer, ctx := newScanCVETestService(t, platform, repo, nil)
+	variant := func(arch string) v1beta1.Match {
+		m := matchForTest("CVE-A")
+		m.Vulnerability.Severity = domain.HighSeverity
+		m.Artifact = v1beta1.GrypePackage{Name: "lib", Version: "1", PURL: "pkg:deb/lib@1?arch=" + arch}
+		return m
+	}
+	ignored := ignoredMatchForTest("CVE-A")
+	ignored.Match = variant("amd64")
+	manifest := domain.CVEManifest{
+		Name: "imageSlug", SBOMCreatorVersion: sbomVer, CVEScannerVersion: scannerVer, CVEDBVersion: dbVer,
+		Annotations: map[string]string{helpersv1.ToolVersionMetadataKey: sbomVer},
+		Content:     &v1beta1.GrypeDocument{Matches: []v1beta1.Match{variant("arm64")}, IgnoredMatches: []v1beta1.IgnoredMatch{ignored}},
+	}
+	require.NoError(t, repo.StoreCVE(ctx, manifest, false))
+	// Both variants now match the exception. The original key set only
+	// contained CVE-A/lib/1, so a second suppression went unnoticed.
+	require.NoError(t, s.ScanCVE(ctx))
+	stored, err := repo.GetCVE(ctx, manifest.Name, sbomVer, scannerVer, dbVer)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Content)
+	summary, err := repo.GetCVESummary(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, summary)
+	t.Logf("stored high=%d, summary high=%d", len(stored.Content.Matches), summary.Spec.Severities.High.All)
+	require.Equal(t, int64(len(stored.Content.Matches)), summary.Spec.Severities.High.All)
+	require.Len(t, stored.Content.IgnoredMatches, 2)
+}
+
 func TestScanService_ScanCVE_CacheHit_UnchangedExceptionSkipsRewrite(t *testing.T) {
 	platform := &recordingPlatform{exceptions: exceptionPolicyForTest("CVE-A")}
 	inner := repositories.NewMemoryStorage(false, false)

@@ -1046,6 +1046,7 @@ func (a *APIServerStore) GetCVE(ctx context.Context, name, SBOMCreatorVersion, C
 	return domain.CVEManifest{
 		Name:                  name,
 		CachedResourceVersion: manifest.ResourceVersion,
+		CachedUID:             string(manifest.UID),
 		ReportCreatedAt:       manifest.Spec.Metadata.Report.CreatedAt.Time,
 		Annotations:           manifest.Annotations,
 		Labels:                manifest.Labels,
@@ -1136,31 +1137,38 @@ func (a *APIServerStore) StoreCVE(ctx context.Context, cve domain.CVEManifest, w
 	if cve.Content != nil {
 		manifest.Spec.Payload = *cve.Content
 	}
+	// A follow-up GET could already see a different writer's payload.
+	record := func(stored *v1beta1.VulnerabilityManifest, err error) error {
+		if err == nil && stored != nil && cve.WrittenRevision != nil {
+			*cve.WrittenRevision = domain.ReportRevision{UID: string(stored.UID), ResourceVersion: stored.ResourceVersion}
+		}
+		return err
+	}
+	store := a.StorageClient.VulnerabilityManifests(a.Namespace)
 	if cve.CreateOnly {
 		// Create atomically so a concurrent successful scan cannot be overwritten.
-		_, err := a.StorageClient.VulnerabilityManifests(a.Namespace).Create(ctx, &manifest, metav1.CreateOptions{})
+		stored, err := store.Create(ctx, &manifest, metav1.CreateOptions{})
 		if errors.IsAlreadyExists(err) {
 			return fmt.Errorf("preserving %q after incomplete exception lookup: %w", manifest.Name, domain.ErrExceptionsDegraded)
 		}
-		return err
+		return record(stored, err)
 	}
 	if cve.CachedResourceVersion != "" {
 		// Retrying createOrUpdate with a newer resourceVersion would apply
 		// the old payload to a different scan. Let the caller re-evaluate it.
-		store := a.StorageClient.VulnerabilityManifests(a.Namespace)
 		current, err := store.Get(ctx, cve.Name, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
-		if current.ResourceVersion != cve.CachedResourceVersion {
+		// A deleted and recreated report may reuse the old resourceVersion.
+		if current.ResourceVersion != cve.CachedResourceVersion || (cve.CachedUID != "" && string(current.UID) != cve.CachedUID) {
 			return errors.NewConflict(v1beta1.Resource("vulnerabilitymanifests"), cve.Name, fmt.Errorf("cached scan superseded"))
 		}
 		current.Annotations = mergeInventoryAnnotations(current.Annotations, manifest.Annotations, true)
 		current.Spec.Payload = manifest.Spec.Payload
-		_, err = store.Update(ctx, current, metav1.UpdateOptions{})
-		return err
+		return record(store.Update(ctx, current, metav1.UpdateOptions{}))
 	}
-	return createOrUpdate(ctx, a.StorageClient.VulnerabilityManifests(a.Namespace),
+	return record(createOrUpdateResult(ctx, store,
 		"CVE manifest", cve.Name, &manifest, metav1.GetOptions{ResourceVersion: resourceVersionMetadata},
 		func(existing *v1beta1.VulnerabilityManifest) bool {
 			existing.Annotations = mergeInventoryAnnotations(existing.Annotations, manifest.Annotations, true)
@@ -1168,7 +1176,7 @@ func (a *APIServerStore) StoreCVE(ctx context.Context, cve domain.CVEManifest, w
 			existing.Spec = manifest.Spec
 			return true
 		},
-		helpers.String("relevant", strconv.FormatBool(withRelevancy)))
+		helpers.String("relevant", strconv.FormatBool(withRelevancy))))
 }
 
 func parseVulnerabilitiesComponents(cve domain.CVEManifest, cvep domain.CVEManifest, namespace string, withRelevancy bool) v1beta1.VulnerabilitiesComponents {
@@ -1422,6 +1430,35 @@ func GetCVESummaryK8sResourceNamespace(ctx context.Context) (string, error) {
 	return namespace, nil
 }
 
+const (
+	imageReportUID       = "kubescape.io/image-report-uid"
+	imageReportVersion   = "kubescape.io/image-report-resource-version"
+	runtimeReportUID     = "kubescape.io/runtime-report-uid"
+	runtimeReportVersion = "kubescape.io/runtime-report-resource-version"
+)
+
+// Each reference describes exactly the payload used for the counts. A cache
+// rewrite supersedes the read version, even if the store returned no revision.
+func setReportRevisions(annotations map[string]string, image, relevant domain.CVEManifest, withRelevancy bool) {
+	set := func(report domain.CVEManifest, uidKey, versionKey string) {
+		delete(annotations, uidKey)
+		delete(annotations, versionKey)
+		revision := domain.ReportRevision{UID: report.CachedUID, ResourceVersion: report.CachedResourceVersion}
+		if report.WrittenRevision != nil {
+			revision = *report.WrittenRevision
+		}
+		if report.Name != "" && report.Content != nil && revision.UID != "" && revision.ResourceVersion != "" {
+			annotations[uidKey] = revision.UID
+			annotations[versionKey] = revision.ResourceVersion
+		}
+	}
+	set(image, imageReportUID, imageReportVersion)
+	if !withRelevancy {
+		relevant = domain.CVEManifest{}
+	}
+	set(relevant, runtimeReportUID, runtimeReportVersion)
+}
+
 func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEManifest, cvep domain.CVEManifest, withRelevancy bool) error {
 	_, span := otel.Tracer("").Start(ctx, "APIServerStore.StoreCVESummary")
 	defer span.End()
@@ -1436,6 +1473,7 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 	if err != nil {
 		return err
 	}
+	setReportRevisions(annotations, cve, cvep, withRelevancy)
 	labels, err := enrichSummaryManifestObjectLabels(ctx, cve.Labels, withRelevancy)
 	if err != nil {
 		return err
@@ -1492,6 +1530,7 @@ func (a *APIServerStore) StoreCVESummary(ctx context.Context, cve domain.CVEMani
 				delete(existing.Annotations, helpersv1.StatusMetadataKey)
 			}
 			existing.Annotations = mergeMaps(existing.Annotations, manifest.Annotations)
+			setReportRevisions(existing.Annotations, cve, cvep, withRelevancy)
 			existing.Labels = mergeSummaryLabels(existing.Labels, manifest.Labels)
 			existing.Spec = manifest.Spec
 			return true
@@ -2853,16 +2892,24 @@ const storageWriteAttempts = 8
 // field on them. name is the object's own name and is what the Get inside the retry uses,
 // so it is the one thing every line here reports about which object is meant.
 func createOrUpdate[T any](ctx context.Context, store objectStore[T], kind, name string, obj T, getOpts metav1.GetOptions, merge func(existing T) bool, extra ...helpers.IDetails) error {
+	_, err := createOrUpdateResult(ctx, store, kind, name, obj, getOpts, merge, extra...)
+	return err
+}
+
+// createOrUpdateResult returns the successful write response, or the zero value
+// when the merge declined the update.
+func createOrUpdateResult[T any](ctx context.Context, store objectStore[T], kind, name string, obj T, getOpts metav1.GetOptions, merge func(existing T) bool, extra ...helpers.IDetails) (T, error) {
+	var zero T
 	if err := ctx.Err(); err != nil {
-		return err
+		return zero, err
 	}
-	_, err := store.Create(ctx, obj, metav1.CreateOptions{})
+	stored, err := store.Create(ctx, obj, metav1.CreateOptions{})
 	if err == nil {
 		logger.L().Debug("stored "+kind+" in storage", append([]helpers.IDetails{helpers.String("name", name)}, extra...)...)
-		return nil
+		return stored, nil
 	}
 	if !errors.IsAlreadyExists(err) {
-		return fmt.Errorf("failed to store %s in storage: %w", kind, err)
+		return zero, fmt.Errorf("failed to store %s in storage: %w", kind, err)
 	}
 
 	// Each attempt reads the latest resourceVersion and reapplies the intended
@@ -2870,24 +2917,24 @@ func createOrUpdate[T any](ctx context.Context, store objectStore[T], kind, name
 	delay := wait.Backoff{Steps: storageWriteAttempts, Duration: 25 * time.Millisecond, Factor: 2, Jitter: 0.2, Cap: time.Second}.DelayFunc()
 	for attempt := 0; attempt < storageWriteAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return zero, err
 		}
 		existing, getErr := store.Get(ctx, name, getOpts)
 		switch {
 		case errors.IsNotFound(getErr):
-			_, err = store.Create(ctx, obj, metav1.CreateOptions{})
+			stored, err = store.Create(ctx, obj, metav1.CreateOptions{})
 			if err != nil && !errors.IsAlreadyExists(err) && !errors.IsConflict(err) {
-				return fmt.Errorf("failed to recreate %s in storage: %w", kind, err)
+				return zero, fmt.Errorf("failed to recreate %s in storage: %w", kind, err)
 			}
 		case getErr != nil:
-			return fmt.Errorf("failed to get %s from storage: %w", kind, getErr)
+			return zero, fmt.Errorf("failed to get %s from storage: %w", kind, getErr)
 		default:
 			if !merge(existing) {
-				return nil
+				return zero, nil
 			}
-			_, err = store.Update(ctx, existing, metav1.UpdateOptions{})
+			stored, err = store.Update(ctx, existing, metav1.UpdateOptions{})
 			if err != nil && !errors.IsConflict(err) && !errors.IsNotFound(err) {
-				return fmt.Errorf("failed to update %s in storage: %w", kind, err)
+				return zero, fmt.Errorf("failed to update %s in storage: %w", kind, err)
 			}
 			// A metadata-only read comes from storage's metadata row, but the update is
 			// checked against the payload's resourceVersion. Objects written by storage
@@ -2901,7 +2948,7 @@ func createOrUpdate[T any](ctx context.Context, store objectStore[T], kind, name
 		}
 		if err == nil {
 			logger.L().Debug("updated "+kind+" in storage", append([]helpers.IDetails{helpers.String("name", name)}, extra...)...)
-			return nil
+			return stored, nil
 		}
 		if attempt+1 == storageWriteAttempts {
 			break
@@ -2910,11 +2957,11 @@ func createOrUpdate[T any](ctx context.Context, store objectStore[T], kind, name
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return zero, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return fmt.Errorf("failed to update %s in storage after %d attempts: %w", kind, storageWriteAttempts, err)
+	return zero, fmt.Errorf("failed to update %s in storage after %d attempts: %w", kind, storageWriteAttempts, err)
 }
 
 func convertToFilteredSBOM(sbom *v1beta1.SBOMSyft) *v1beta1.SBOMSyftFiltered {

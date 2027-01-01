@@ -30,6 +30,12 @@ type ExceptionStats struct {
 	ExpiredBySource map[string]int
 }
 
+// ReportRevision identifies one stored version, including across delete and recreate.
+type ReportRevision struct {
+	UID             string
+	ResourceVersion string
+}
+
 // CVEManifest contains a JSON CVE report manifest with some metadata
 type CVEManifest struct {
 	// CreateOnly protects an existing report when fresh matching used an
@@ -39,6 +45,11 @@ type CVEManifest struct {
 	// CachedResourceVersion binds exception-only updates to the report that
 	// was evaluated. Fresh scans leave it empty.
 	CachedResourceVersion string `json:"-"`
+	CachedUID             string `json:"-"`
+
+	// WrittenRevision is an optional, per-write receipt for summary publication.
+	// Only the successful storage response can identify the version just written.
+	WrittenRevision *ReportRevision `json:"-"`
 
 	// ReportCreatedAt is the successful vulnerability evaluation time. Zero means
 	// unknown; cache hits and SecurityException-only rewrites preserve this value.
