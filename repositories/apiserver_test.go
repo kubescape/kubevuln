@@ -1525,7 +1525,10 @@ func TestAPIServerStore_StoreCVESummaryStub(t *testing.T) {
 
 		// Seed a real summary (non-zero severities) directly in storage
 		real := &v1beta1.VulnerabilityManifestSummary{
-			ObjectMeta: metav1.ObjectMeta{Name: resourceName},
+			ObjectMeta: metav1.ObjectMeta{Name: resourceName, Annotations: map[string]string{
+				helpersv1.WlidMetadataKey:          workload.Wlid,
+				helpersv1.ContainerNameMetadataKey: workload.ContainerName,
+			}},
 			Spec: v1beta1.VulnerabilityManifestSummarySpec{
 				Severities: v1beta1.SeveritySummary{
 					High: v1beta1.VulnerabilityCounters{All: 3, Relevant: 1},
@@ -1570,7 +1573,10 @@ func TestAPIServerStore_StoreCVESummaryStub_DoesNotUseMetadataGet(t *testing.T) 
 	// Seed a real summary so the stub's Create returns AlreadyExists and the
 	// retry-path Get executes.
 	real := &v1beta1.VulnerabilityManifestSummary{
-		ObjectMeta: metav1.ObjectMeta{Name: resourceName},
+		ObjectMeta: metav1.ObjectMeta{Name: resourceName, Annotations: map[string]string{
+			helpersv1.WlidMetadataKey:          workload.Wlid,
+			helpersv1.ContainerNameMetadataKey: workload.ContainerName,
+		}},
 		Spec: v1beta1.VulnerabilityManifestSummarySpec{
 			Severities: v1beta1.SeveritySummary{
 				High: v1beta1.VulnerabilityCounters{All: 3, Relevant: 1},
@@ -1798,6 +1804,8 @@ func TestAPIServerStore_CVESummary_LongWorkloadNameKeepsOwnIdentity(t *testing.T
 		// a container called like the hash of the second one
 		{Wlid: "wlid://cluster-c/namespace-n/pod-" + x, ContainerName: "a-b-61d533ad9f23e34d"},
 	}
+	// The first workload already existed before the name migration.
+	seedLegacySummary(t, a, context.WithValue(t.Context(), domain.WorkloadKey{}, workloads[0]))
 	critical := v1beta1.Match{Vulnerability: v1beta1.Vulnerability{VulnerabilityMetadata: v1beta1.VulnerabilityMetadata{Severity: domain.CriticalSeverity}}}
 	names := map[string]bool{}
 
@@ -2051,7 +2059,7 @@ func TestAPIServerStore_getCVESummaryK8sResourceName(t *testing.T) {
 				Wlid:          "wlid://cluster-aaa/namespace-kube-system/pod-etcd-control-plane",
 				ContainerName: "etcd-control-plane",
 			},
-			expRes: "pod-etcd-control-plane-etcd-control-plane",
+			expRes: "pod.etcd-control-plane-etcd-control-plane-c60358150043b164",
 		},
 		{
 			workload: domain.ScanCommand{},
@@ -3284,13 +3292,13 @@ func TestAPIServerStore_GetCVESummary_WorkloadNamespace(t *testing.T) {
 	summary, err := a.GetCVESummary(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, summary)
-	require.Equal(t, "deployment-my-deployment-main", summary.Name)
+	require.Equal(t, "deployment.my-deployment-main-4a512f42ce65024e", summary.Name)
 
-	storedInNs, err := clientset.SpdxV1beta1().VulnerabilityManifestSummaries("custom-workload-ns").Get(ctx, "deployment-my-deployment-main", metav1.GetOptions{})
+	storedInNs, err := clientset.SpdxV1beta1().VulnerabilityManifestSummaries("custom-workload-ns").Get(ctx, "deployment.my-deployment-main-4a512f42ce65024e", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, storedInNs)
 
-	_, err = clientset.SpdxV1beta1().VulnerabilityManifestSummaries("kubescape").Get(ctx, "deployment-my-deployment-main", metav1.GetOptions{})
+	_, err = clientset.SpdxV1beta1().VulnerabilityManifestSummaries("kubescape").Get(ctx, "deployment.my-deployment-main-4a512f42ce65024e", metav1.GetOptions{})
 	require.Error(t, err)
 	require.True(t, apierrors.IsNotFound(err))
 }
