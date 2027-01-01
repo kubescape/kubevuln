@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -311,17 +312,24 @@ func TestBackendAdapter_GetCVEExceptions_BoundsBackendCall(t *testing.T) {
 		"registry scan": "",
 	} {
 		t.Run(name, func(t *testing.T) {
-			var hasDeadline bool
 			a := NewBackendAdapter("account", "apiServer", "eventReceiver", "", &repositories.NoOpSecurityExceptionRepository{}).
 				WithBackendClient(&MockBackendClient{
 					GetCVEExceptionsFunc: func(ctx context.Context, _ string, _ string, _ *identifiers.PortalDesignator, _ map[string]string) ([]armotypes.VulnerabilityExceptionPolicy, error) {
-						_, hasDeadline = ctx.Deadline()
-						return nil, nil
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(31 * time.Second):
+							return nil, errors.New("backend request outlived its timeout")
+						}
 					},
 				})
-			_, _, err := a.GetCVEExceptions(scanContext(wlid, "container", "docker.io/library/nginx:1.25"))
-			require.NoError(t, err)
-			assert.True(t, hasDeadline)
+			// Virtual time advances only when the caller and the backend are blocked.
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				_, _, err := a.GetCVEExceptions(scanContext(wlid, "container", "docker.io/library/nginx:1.25"))
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, 30*time.Second, time.Since(start))
+			})
 		})
 	}
 }
