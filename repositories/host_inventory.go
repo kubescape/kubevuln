@@ -43,6 +43,8 @@ func hostInventoryIdentifier(prefix, node string) string {
 	return prefix + base + "-" + suffix
 }
 
+func (a *APIServerStore) HostProfileNamespace() string { return a.Namespace }
+
 // GetHostSBOM fetches exactly the producer object for node, without image-version
 // invalidation or any writes to producer-owned storage.
 func (a *APIServerStore) GetHostSBOM(ctx context.Context, node string) (domain.SBOM, error) {

@@ -10,6 +10,8 @@ import (
 
 // HostSBOMRepository reads existing producer-owned host inventory.
 type HostSBOMRepository interface {
+	// HostProfileNamespace owns the inventory and the node's shared scan results.
+	HostProfileNamespace() string
 	GetHostSBOM(ctx context.Context, rawNodeName string) (domain.SBOM, error)
 }
 
